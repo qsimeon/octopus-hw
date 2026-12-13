@@ -348,7 +348,7 @@
 <header class="hero">
   <div class="wrap hero-grid">
     <div class="hero-text">
-      <span class="eyebrow">MIT MAS.664 &middot; Spring 2026</span>
+      <span class="eyebrow">Accepted at the NeurIPS 2026 Agentic Web workshop</span>
       <h1>Universal agentic <span class="accent">hardware control.</span></h1>
       <p class="lede">
         Octopus brings embedded hardware to life — automatically.
@@ -371,11 +371,8 @@
         <button type="button" id="copy-btn" aria-label="Copy install command">Copy</button>
       </div>
       <p class="install-note">
-        Needs <code>OPENROUTER_API_KEY</code> exported in your shell &mdash; the agent
-        uses it to call models (Gemini 3 Flash, Sonnet, Kimi K2, and others; swap in
-        <code>octopus.toml</code>). Get a key at
-        <a href="https://openrouter.ai/">openrouter.ai</a>.
-        <code>export OPENROUTER_API_KEY=sk-or-...</code> before you run the install.
+        Needs a hosted model API key. See the
+        <a href="https://github.com/qsimeon/octopus-hw#readme">README</a> for setup.
       </p>
 
       <div class="ctas">
@@ -426,7 +423,7 @@
       <div class="stage">
         <div class="num">05 &nbsp;/&nbsp; DEPLOY</div>
         <div class="name">Make it live.</div>
-        <div class="desc">Installs the Python dependencies, starts the server, and writes the snippets you'd paste into Claude Desktop or any MCP client to connect.</div>
+        <div class="desc">Installs the Python dependencies, starts the server, and writes the connection settings for any MCP client.</div>
       </div>
     </div>
 
@@ -465,7 +462,7 @@
       <div class="feature">
         <div class="ico">M</div>
         <h3>Model-agnostic</h3>
-        <p>Pick any model that <a href="https://openrouter.ai/">OpenRouter</a> routes to &mdash; Gemini 3 Flash, Sonnet 4.6, Kimi K2, Opus 4.7, and ~6 more. One line in <code>octopus.toml</code>. Set <code>OPENROUTER_API_KEY</code> once, swap whenever.</p>
+        <p>Choose a supported hosted model in <code>octopus.toml</code>. See the <a href="https://github.com/qsimeon/octopus-hw#readme">README</a> for API key setup and configuration.</p>
       </div>
       <div class="feature">
         <div class="ico">H</div>
@@ -485,12 +482,12 @@
       <div class="feature">
         <div class="ico">&#9673;</div>
         <h3>Self-perception</h3>
-        <p>When a camera is plugged in, the agent uses it as a second mirror &mdash; visually confirming the hardware actually did what it told it to. Self-watching at the hardware layer, paired with the daemon's self-watching at the software layer.</p>
+        <p>In development: testing whether a camera can distinguish expected arm motion from no motion, and whether the agent can say when it cannot tell.</p>
       </div>
       <div class="feature">
         <div class="ico">&#8612;</div>
         <h3>MCP-compatible</h3>
-        <p>Claude Desktop, ChatGPT desktop, OpenClaw, Claude Code, your local Ollama, our own bridge &mdash; anything that speaks MCP connects to the same URL.</p>
+        <p>Connect any MCP client to the generated server using its connection settings.</p>
       </div>
     </div>
   </div>
@@ -504,7 +501,7 @@
       Run one install command on a Pi with hardware plugged in. ~20 minutes later you have an
       MCP server tailored to whatever you plugged in, with no per-device code in our repo. The
       clip below runs through that whole flow on our reference rig &mdash; install,
-      Claude Desktop picks up the server, Claude calls a tool, arm moves.
+      an MCP client connects, the agent calls a tool, and the arm moves.
     </p>
 
     <div class="video-frame">
@@ -517,7 +514,7 @@
     </div>
 
     <p class="sec-lede" style="margin-top:18px;font-size:14px;color:var(--text-faint)">
-      ~40 s walkthrough &mdash; Pi install completes, Claude Desktop connects to the public
+      ~40 s walkthrough &mdash; Pi install completes, an MCP client connects to the public
       tunnel, arm physically responds.
     </p>
 
@@ -527,8 +524,8 @@
       two extra framework steps run after &mdash; they give the agent extra context about
       hardware we demo on a lot. A background daemon then keeps the server healthy by tailing
       its logs and asking the agent to patch anything that breaks. A single
-      <code>octopus expose</code> command publishes the whole thing over a Cloudflare
-      quick-tunnel, so any MCP client on the public internet can reach it.
+      <code>octopus expose</code> command publishes the whole thing over a public
+      tunnel, so any MCP client on the public internet can reach it.
     </p>
 
     <div class="video-frame">
@@ -547,9 +544,9 @@
       </figure>
       <figure class="shot">
         <img src="demo-frames/rig-closeup.jpeg" alt="Closer view of the arm gripper with camera facing it">
-        <figcaption><strong>Closed-loop eye.</strong> The camera looks at the gripper. Every arm
-        command triggers a frame capture, and the agent compares the new frame against the one
-        before it to confirm the hardware actually did what it was told.</figcaption>
+        <figcaption><strong>Closed-loop eye (in development).</strong> The camera faces the gripper.
+        We are testing whether it can distinguish expected motion from no motion, and
+        report when the images are inconclusive.</figcaption>
       </figure>
       <figure class="shot">
         <img src="demo-frames/rig-pose.jpeg" alt="Arm in a different pose showing reach">
@@ -610,9 +607,9 @@
         <div class="body">
           <p><strong>Software face:</strong> failed pipeline stages can edit the spec that
           governs them on retry; the daemon tails its own server's logs and patches what
-          breaks.<br><strong>Hardware face:</strong> the camera watches the arm the agent
-          just moved &mdash; it grounds the system in the physical world by giving the agent
-          a way to see the consequences of its own actions.</p>
+          breaks.<br><strong>Hardware face (in development):</strong> we are testing whether
+          camera images can show the consequences of an arm command, including when
+          the images do not establish whether the arm moved as expected.</p>
         </div>
         <span class="hint">hover to expand</span>
       </div>
