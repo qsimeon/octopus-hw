@@ -282,6 +282,15 @@ def run_agent(prompt: str, config: dict, log_path: Path,
 # RALPH loop — Read, Agent, Loop, Pass, Halt
 # ---------------------------------------------------------------------------
 
+def _remaining_stage_budget(stage: str, deadline: float, verbose: bool) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        log("pipeline", f"{stage} FAILED: stage budget exhausted", verbose)
+        print(f"FATAL: {stage} exhausted its stage budget", file=sys.stderr)
+        sys.exit(1)
+    return remaining
+
+
 def run_pipeline(config: dict, max_attempts: int, edit_specs: bool,
                  resume: bool, verbose: bool,
                  stages: list[tuple[str, str]] | None = None) -> None:
@@ -307,16 +316,12 @@ def run_pipeline(config: dict, max_attempts: int, edit_specs: bool,
             continue
 
         out.unlink(missing_ok=True)
-        stage_start = time.time()
+        deadline = time.monotonic() + stage_budget_sec
 
         for attempt in range(1, max_attempts + 1):
-            # Per-stage budget: stop retrying once total stage time exceeds budget
-            elapsed_stage = time.time() - stage_start
-            if elapsed_stage >= stage_budget_sec:
-                log("pipeline", f"{stage} BUDGET EXCEEDED ({elapsed_stage:.0f}s >= {stage_budget_sec}s) — stopping retries", verbose)
-                break
+            _remaining_stage_budget(stage, deadline, verbose)
             log("pipeline", f"{stage} attempt {attempt}/{max_attempts}", verbose)
-            t0 = time.time()
+            t0 = time.monotonic()
 
             try:
                 # Markov propagation: first attempt embeds spec, retries point to file
@@ -325,12 +330,19 @@ def run_pipeline(config: dict, max_attempts: int, edit_specs: bool,
                 else:
                     prompt = build_retry_prompt(stage, out, prev_path, agent_log,
                                                edit_specs=edit_specs, config=config)
-                run_agent(prompt, config, agent_log)
-                elapsed = time.time() - t0
+                remaining = _remaining_stage_budget(stage, deadline, verbose)
+                timeout = min(attempt_timeout_sec, remaining)
+                run_agent(prompt, {**config, "stage_attempt_timeout_sec": timeout}, agent_log)
             except subprocess.TimeoutExpired:
-                log("pipeline", f"{stage} attempt timeout after {attempt_timeout_sec}s", verbose)
+                out.unlink(missing_ok=True)
+                log("pipeline", f"{stage} attempt timed out", verbose)
+                _remaining_stage_budget(stage, deadline, verbose)
                 continue
 
+            if time.monotonic() >= deadline:
+                out.unlink(missing_ok=True)
+                _remaining_stage_budget(stage, deadline, verbose)
+            elapsed = time.monotonic() - t0
             if out.exists() and out.stat().st_size > 0:
                 # Detect self-editing specs via git diff
                 spec_path = PROTOCOL_DIR / f"{stage}.md"
@@ -394,6 +406,7 @@ def run_perceive(config: dict, verbose: bool) -> bool:
     )
 
     log("perceive", "selecting perception camera from discovered tools", verbose)
+    out.unlink(missing_ok=True)
     try:
         run_agent(prompt, config, agent_log)
     except subprocess.TimeoutExpired:
@@ -450,6 +463,7 @@ def run_arm(config: dict, verbose: bool) -> bool:
     )
 
     log("arm", "checking for robotic arm and verifying tools", verbose)
+    out.unlink(missing_ok=True)
     try:
         run_agent(prompt, config, agent_log)
     except subprocess.TimeoutExpired:
@@ -708,8 +722,11 @@ def daemon_loop(config: dict, interval: int, verbose: bool) -> None:
                 if config.get("perception_enabled", False):
                     _update_state_summary(frame_path, report, config)
 
-                if report and report.get("status") != "healthy":
-                    log("daemon", f"status={report['status']}, healing", verbose)
+                status = report.get("status") if report else None
+                if status == "healthy":
+                    log("daemon", "healthy", verbose)
+                elif status in ("degraded", "error", "down"):
+                    log("daemon", f"status={status}, healing", verbose)
                     heal = _run_daemon_stage(
                         "heal", "heal",
                         f"Watch report:\n```json\n{json.dumps(report, indent=2)}\n```\n"
@@ -732,7 +749,7 @@ def daemon_loop(config: dict, interval: int, verbose: bool) -> None:
                             log("daemon", "device_moved_error -> running reprobe", verbose)
                             run_reprobe(config, verbose)
                 else:
-                    log("daemon", "healthy", verbose)
+                    log("daemon", "watch report unavailable", verbose)
 
                 # Agent-compressed log: if log is large, ask the light model
                 # to summarize it rather than blindly truncating
@@ -824,7 +841,8 @@ def main():
         config["max_attempts"] = args.max_attempts
 
     max_attempts = config.get("max_attempts", DEFAULT_MAX_ATTEMPTS)
-    edit_specs = not args.no_edit_specs
+    config["no_edit_specs"] = args.no_edit_specs
+    edit_specs = not config["no_edit_specs"]
     interval = args.watch_interval or config.get("watch_interval", 300)
 
     GENERATED_DIR.mkdir(parents=True, exist_ok=True)

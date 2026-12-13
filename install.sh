@@ -499,7 +499,9 @@ if [ "$HAS_KEY" = true ] && [ "$OCTOPUS_NO_RUN" != "1" ]; then
     # Ensure the ticker dies and a final newline is written, even on error.
     cleanup_ticker() {
         kill "$TICKER_PID" 2>/dev/null || true
-        [ "$LIVE" = "1" ] && printf '\r\033[K' > /dev/tty
+        if [ "$LIVE" = "1" ]; then
+            printf '\r\033[K' > /dev/tty
+        fi
     }
     trap cleanup_ticker EXIT
     if PYTHONIOENCODING=utf-8 uv run python -m octopus.orchestrator --verbose; then
