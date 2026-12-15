@@ -16,6 +16,7 @@ Entry point: octopus-pipeline = "octopus.orchestrator:main"
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -103,10 +104,10 @@ def load_config() -> dict:
             config["perception_expected_camera"] = p.get("expected_camera", "")
         if "arm" in raw:
             a = raw["arm"]
-            config["arm_enabled"] = a.get("enabled", True)
+            config["arm_enabled"] = a.get("enabled", False)
             config["arm_expected"] = a.get("expected_arm", "")
         else:
-            config["arm_enabled"] = True
+            config["arm_enabled"] = False
             config["arm_expected"] = ""
         # The [perception] section governs the entire perception subsystem
         # (camera + rail — rail is the perception actuator since the camera
@@ -436,13 +437,21 @@ def run_arm(config: dict, verbose: bool) -> bool:
     Conditional: only does real work if identify flagged a robotic arm. Analogous
     to run_perceive for the camera. Reads the identify + serve outputs, and if
     the arm tools look wrong, the agent rewrites them using scservo_sdk.
-    """
-    if not config.get("arm_enabled", True):
-        log("arm", "arm step disabled in config, skipping", verbose)
-        return False
 
+    Off unless `[arm] enabled = true`. The step never moves the arm, so it is safe
+    to re-run unattended from reprobe. Whatever the agent reports, the tools must
+    then pass the simulated-bus check (octopus.arm_check) or the step is `unsafe`
+    and the server is stopped. Arm tools from the serve stage are checked even
+    when the step is off.
+    """
     identify_out = GENERATED_DIR / "identify" / "output.json"
     server_py = GENERATED_DIR / "serve" / "server.py"
+
+    if not config.get("arm_enabled", False):
+        log("arm", "arm step disabled in config, skipping", verbose)
+        if server_py.exists() and "def arm_" in server_py.read_text(encoding='utf-8'):
+            gate_arm_tools(server_py, verbose)
+        return False
     if not identify_out.exists() or not server_py.exists():
         log("arm", "identify or serve output missing; skipping", verbose)
         return False
@@ -464,28 +473,91 @@ def run_arm(config: dict, verbose: bool) -> bool:
 
     log("arm", "checking for robotic arm and verifying tools", verbose)
     out.unlink(missing_ok=True)
+    # The step's reads are the next arm tool calls; a pending re-arm must not fire on them.
+    (stage_dir / "rearm").unlink(missing_ok=True)
+    timed_out = False
     try:
         run_agent(prompt, config, agent_log)
     except subprocess.TimeoutExpired:
         log("arm", "timeout", verbose)
-        return False
+        timed_out = True
 
-    if out.exists() and out.stat().st_size > 0:
-        try:
-            result = json.loads(out.read_text(encoding='utf-8'))
-        except json.JSONDecodeError:
-            log("arm", "output not valid JSON", verbose)
+    # Check whatever arm tools the server now has, whatever the agent concluded.
+    check = None
+    if server_py.exists() and "def arm_" in server_py.read_text(encoding='utf-8'):
+        check = gate_arm_tools(server_py, verbose)
+    if timed_out or not out.exists() or out.stat().st_size == 0:
+        return False
+    try:
+        result = json.loads(out.read_text(encoding='utf-8'))
+    except json.JSONDecodeError:
+        log("arm", "output not valid JSON", verbose)
+        return False
+    status = result.get("status", "unknown")
+    if check is not None:
+        result["safety_check"] = check
+        if not check["passed"]:
+            result["agent_status"] = status
+            result["status"] = "unsafe"
+            out.write_text(json.dumps(result, indent=2), encoding='utf-8')
             return False
-        status = result.get("status", "unknown")
-        if status == "no_arm":
-            log("arm", "no robotic arm detected; skipping", verbose)
+    if status == "no_arm":
+        log("arm", "no robotic arm detected; skipping", verbose)
+        return False
+    if status in ("ok", "patched"):
+        if check is None:
+            log("arm", f"agent reported {status}, but server.py has no arm tools", verbose)
             return False
-        if status in ("ok", "patched"):
-            tools = result.get("arm_tools", [])
-            log("arm", f"{status}: {len(tools)} arm tool(s)", verbose)
-            return True
-        log("arm", f"status={status}", verbose)
+        out.write_text(json.dumps(result, indent=2), encoding='utf-8')
+        tools = result.get("arm_tools", [])
+        log("arm", f"{status}: {len(tools)} arm tool(s); simulated-bus check passed", verbose)
+        return True
+    log("arm", f"status={status}", verbose)
     return False
+
+
+def check_arm_tools(server_py: Path, timeout_sec: int = 120) -> dict:
+    """Run octopus.arm_check on a generated server in its own process.
+
+    A separate process keeps the generated module, the simulated SDK and the
+    blocked serial ports out of the orchestrator.
+    """
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "octopus.arm_check", str(server_py)],
+            cwd=PROTOCOL_DIR.parent, capture_output=True, text=True, timeout=timeout_sec,
+        )
+        return json.loads(proc.stdout)
+    except subprocess.TimeoutExpired:
+        return {"passed": False, "cases": [], "error": f"check timed out after {timeout_sec}s"}
+    except (json.JSONDecodeError, OSError) as exc:
+        return {"passed": False, "cases": [], "error": f"check did not report: {exc}"}
+
+
+def gate_arm_tools(server_py: Path, verbose: bool) -> dict:
+    """Check the arm tools; if they fail, stop the server and hold it down.
+
+    The `_generated/arm/unsafe` marker keeps the daemon and `octopus start` from
+    bringing the server back until the tools pass. Deploy starts the server before
+    this runs, so unchecked tools are live for that window.
+    """
+    check = check_arm_tools(server_py)
+    marker = GENERATED_DIR / "arm" / "unsafe"
+    if check["passed"]:
+        marker.unlink(missing_ok=True)
+        return check
+    failed = [c["name"] for c in check.get("cases", []) if not c["passed"]]
+    reason = ", ".join(failed) or check.get("error", "no cases ran")
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(reason + "\n", encoding='utf-8')
+    log("arm", f"arm tools failed the simulated-bus check: {reason}", verbose)
+    if is_server_running():
+        try:
+            os.kill(int(SERVER_PID.read_text().strip()), signal.SIGTERM)
+            log("arm", "server stopped; it stays down until the arm tools pass", verbose)
+        except (ValueError, ProcessLookupError, PermissionError) as exc:
+            log("arm", f"could not stop the server: {exc}", verbose)
+    return check
 
 
 # ---------------------------------------------------------------------------
@@ -671,8 +743,10 @@ def daemon_loop(config: dict, interval: int, verbose: bool) -> None:
     try:
         while True:
             try:
-                # 1. Restart server if down
-                if not is_server_running():
+                # 1. Restart server if down, unless its arm tools failed the check
+                if not is_server_running() and (GENERATED_DIR / "arm" / "unsafe").exists():
+                    log("daemon", "server held down: arm tools failed the simulated-bus check", verbose)
+                elif not is_server_running():
                     log("daemon", "server down, restarting", verbose)
                     start_sh = GENERATED_DIR / "deploy" / "start.sh"
                     if start_sh.exists():

@@ -57,8 +57,11 @@ rail_step_pulse_us = 800       # Stepper pulse half-period (tested-safe rate).
                                # 300-1500 us is the safe range. Lower = faster.
 
 [arm]
-enabled = true                 # Arm stage verifies/patches arm tools if an arm is discovered.
-                               # Set false to skip (e.g. non-demo installs).
+enabled = false                # Arm stage verifies/patches arm tools if an arm is discovered.
+                               # Off by default; turn on for a supervised arm setup.
+                               # The stage never moves the arm, and its tools must
+                               # pass the simulated-bus check (octopus.arm_check).
+                               # Torque comes on only when a person runs `octopus arm on`.
                                # When enabled the spec mandates two invariants in the
                                # generated server: (1) the serial port is opened LAZILY
                                # via a `_get_arm()` getter (NOT at module import — keeps

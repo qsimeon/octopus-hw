@@ -17,6 +17,11 @@ case "${1:-help}" in
         bash "$OCTOPUS_DIR/scripts/stop.sh"
         ;;
     start)
+        if [ -f "$OCTOPUS_DIR/_generated/arm/unsafe" ]; then
+            echo "Not starting: the arm tools failed the simulated-bus check ($(cat "$OCTOPUS_DIR/_generated/arm/unsafe"))."
+            echo "Fix them (octopus run), or delete _generated/arm/unsafe once they pass."
+            exit 1
+        fi
         if [ -f "$OCTOPUS_DIR/_generated/deploy/start.sh" ]; then
             bash "$OCTOPUS_DIR/_generated/deploy/start.sh"
         else
@@ -260,6 +265,39 @@ case "${1:-help}" in
             --resume --daemon --verbose \
             >> "$OCTOPUS_DIR/_generated/octopus.log" 2>&1 &
         echo "Daemon resumed (PID $!)"
+        ;;
+    arm)
+        # Manual re-arm (protocol/privileged/arm.md): the generated arm tools never
+        # turn servo torque on by themselves. A person at the arm runs `octopus arm on`.
+        ARM_DIR="$OCTOPUS_DIR/_generated/arm"
+        case "${2:-}" in
+            on)
+                if [ -f "$ARM_DIR/unsafe" ]; then
+                    echo "Not re-arming: the arm tools failed the simulated-bus check ($(cat "$ARM_DIR/unsafe"))."
+                    exit 1
+                fi
+                mkdir -p "$ARM_DIR" \
+                    && rm -f "$ARM_DIR/disarm" \
+                    && date +%s > "$ARM_DIR/rearm.tmp" \
+                    && mv -f "$ARM_DIR/rearm.tmp" "$ARM_DIR/rearm" \
+                    || { echo "Could not write the re-arm request in $ARM_DIR." >&2; exit 1; }
+                echo "Re-arm requested. Within 2 minutes, the next arm tool call holds each joint"
+                echo "where it is, turns torque on and allows moves."
+                ;;
+            off)
+                # Disarm first: the server lets a disarm cancel a pending re-arm.
+                mkdir -p "$ARM_DIR" \
+                    && : > "$ARM_DIR/disarm" \
+                    && rm -f "$ARM_DIR/rearm" \
+                    || { echo "Could not write the disarm request in $ARM_DIR." >&2; exit 1; }
+                echo "Disarm requested. The next arm tool call refuses moves until: octopus arm on"
+                echo "Torque is left as it is. The power switch is the way to stop the arm."
+                ;;
+            *)
+                echo "Usage: octopus arm on|off"
+                exit 2
+                ;;
+        esac
         ;;
     reprobe)
         # Reprobe: re-discover hardware and patch the live server
@@ -512,6 +550,7 @@ except: print('openrouter/google/gemini-3-flash-preview')
         echo "  pause       Suspend the daemon (server stays running)"
         echo "  resume      Resume the daemon after pause"
         echo "  reprobe     Re-discover hardware after a re-plug; patch live server"
+        echo "  arm on|off  Let the arm move (run by a person at the arm) or refuse moves"
         echo "  expose      Create a public HTTPS tunnel via Cloudflare"
         echo "  validate    Check the generated server"
         echo "  uninstall   Stop everything, remove _generated/, remove CLI symlink"

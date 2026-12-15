@@ -54,26 +54,31 @@ and does nothing.
    - Uses `scservo_sdk` (imported from the `feetech-servo-sdk` pip package)
    - Opens the correct serial port (usually `/dev/ttyACM0` on Pi, varies on Mac)
    - Uses `PacketHandler(0)` — protocol version 0 is required for SCS / Feetech servos
-   - **Enables torque at module init** — `write1ByteTxRx(port, mid, 40, 1)` for motor IDs 1-6. This is non-negotiable: without it, every position command succeeds on the wire and does nothing physically. If the current server.py is missing the torque-enable loop, that alone is reason to rewrite.
+   - **Never turns torque on by itself.** The session starts disarmed at import and at every port open, including the reopen after a USB flap, and opening the port writes nothing to the servos. Torque comes on only through the manual re-arm (see "Torque and the manual re-arm" below). A server that writes `ADDR_TORQUE_ENABLE = 1` at import, at port open or at the end of `arm_rest()` is reason to rewrite.
 
-3. **Verify physical motion, not just server acks.** `status: ok` from `arm_set_joint_angle` only proves a packet was accepted — it does NOT prove the servo physically moved. You MUST do a before/after position read:
-   a. `before_raw = arm_get_joint_angle(2)` — current raw position of joint 2
-   b. Pick a target far from `before_raw` (e.g. if before ≈ 2048, target raw ≈ 1500 or 2500).
-      Convert to degrees and call `arm_set_joint_angle(joint=2, angle=<deg>, speed=500)`.
-   c. Wait ~2 seconds for the servo to slew.
-   d. `after_raw = arm_get_joint_angle(2)` — current raw position again.
-   e. If `|after_raw - before_raw| < 50` (negligible motion for a commanded large move),
-      **the servo is not responding**. The most common cause is missing torque-enable.
-      Rewrite server.py to add the torque-enable loop, restart the server, and repeat
-      the verification.
-   f. If the servo does move, record the before/after/target numbers in the output
-      notes so the user can see proof.
+3. **Verify the tools without moving the arm.** This step never commands motion. The
+   daemon re-runs it unattended after a re-plug, and a move needs a person at the arm.
+   a. Run the simulated-bus check:
+      `uv run python -m octopus.arm_check _generated/serve/server.py`.
+      It imports `server.py` against a simulated servo bus and plays the torque rules
+      below: nothing opens at import, opening leaves torque alone, moves are refused
+      while disarmed, a re-arm holds every joint where it is, a zero torque limit or a
+      torque-off joint is reported instead of `ok`, a reconnect disarms, and
+      `octopus arm off` disarms. Every case must pass.
+   b. On the real arm, use reads only (the orchestrator clears any pending re-arm before
+      this step, so these reads cannot arm it). `arm_read_status()` should answer for every joint,
+      report `"armed": false` and give each joint's `torque_enabled`.
+   c. Say in the output notes that motion was not verified. A person verifies motion in
+      a supervised session, after `octopus arm on`.
 
-4. If the arm tools look correct AND the physical-motion check passed, write
-   `{"status": "ok", "arm_tools": [...], "notes": "verified motion: joint 2 moved from <before> to <after> raw (commanded <target>)"}`.
+4. If the arm tools look correct, the simulated-bus check passes and the reads work, write
+   `{"status": "ok", "arm_tools": [...], "notes": "simulated-bus check passed; reads ok; motion not verified (needs a person at the arm)"}`.
    Otherwise, rewrite the arm section as described, restart the server via
    `bash ~/octopus/_generated/deploy/start.sh` (after killing the old server),
-   and re-run the verification. Do not claim "ok" without a successful motion check.
+   and re-run the verification. Do not claim "ok" without a passing simulated-bus check.
+   The orchestrator re-runs the check itself. If it fails, the step is `unsafe`, the
+   server is stopped, and `_generated/arm/unsafe` keeps the daemon, `octopus start` and
+   `octopus arm on` from bringing it back until the tools pass.
 
 5. If the arm tools are missing, stubbed, or wrong (e.g. raw pyserial bytes, `ch340_*`
    tool names, `send_serial_command`, tools that return `"not implemented"`),
@@ -119,16 +124,38 @@ and does nothing.
   - `ADDR_STS_GOAL_ACC     = 41`  (1 byte, 0–254 ramp; default 30 for smooth motion. Without setting it, the servo defaults to maximum acceleration and slams to full speed instantly — movements look jerky and abrupt.)
   - `ADDR_GOAL_POSITION    = 42`  (2 bytes, target position)
   - `ADDR_GOAL_SPEED       = 46`  (2 bytes, 0–32767; smaller is slower)
+  - `ADDR_TORQUE_LIMIT     = 48`  (2 bytes, 0–1000; at 0 the servo exerts no force)
   - `ADDR_PRESENT_POSITION = 56`  (2 bytes, current position)
   - `ADDR_PRESENT_LOAD     = 60`  (2 bytes, instantaneous load)
   - `ADDR_PRESENT_VOLTAGE  = 62`  (1 byte ×0.1 V)
   - `ADDR_PRESENT_TEMP     = 63`  (1 byte, °C — spec ceiling 40 °C, hard fault ~70 °C)
-- **CRITICAL: enable torque at module init.** STS3215 servos silently ignore
-  `write2ByteTxRx(GOAL_POSITION)` when torque is disabled — the bus returns
-  `result=0` (success) but the physical servo holds position. Right after
-  opening the port and instantiating `PacketHandler(0)`, loop motor IDs 1-6 and
-  call `packet.write1ByteTxRx(port, mid, ADDR_TORQUE_ENABLE, 1)` for each.
-  Without this, every position command silently no-ops.
+- **CRITICAL: torque and the manual re-arm.** STS3215 servos silently ignore
+  `write2ByteTxRx(GOAL_POSITION)` when torque is off or the torque limit is 0: the bus
+  returns `result=0` (success) and the servo holds position. A servo whose torque comes
+  on drives straight to whatever goal its register holds, however old. So the tools
+  never turn torque on by themselves, and every move first checks that it can take effect.
+  - The session starts **disarmed** at import and at every port open, including the
+    reopen after a USB flap. Opening the port writes nothing to the servos, so a joint
+    that was holding keeps holding and a joint that was off stays off.
+  - A person at the arm re-arms with `octopus arm on`, which writes the current Unix
+    time to `_generated/arm/rearm`. On the next arm tool call the server deletes that
+    file and, if it is under 120 s old, writes each active joint's goal to its present
+    position, then writes `ADDR_TORQUE_ENABLE = 1`, then marks the session armed.
+    Re-arming never moves the arm. Find the file from `server.py` itself:
+    `Path(__file__).resolve().parent.parent / "arm" / "rearm"`.
+  - `octopus arm off` writes `_generated/arm/disarm` and deletes any pending `rearm` file.
+    The next tool call deletes both files and disarms; a disarm always cancels a pending
+    re-arm. Disarming refuses moves and leaves torque as it is; the power switch is the
+    way to stop the arm.
+  - The same refusal covers every tool that writes a goal (`arm_set_joint_angle`,
+    `arm_set_all_joints`, `arm_home`), for every joint.
+  - While disarmed, a move tool writes nothing to the bus and returns
+    `{"status": "error", "error": "arm is disarmed; a person re-arms it with `octopus arm on`", "armed": false, "transient": false, "joint": <int>}`.
+    Reads keep working.
+  - Before every move, read the joint's `ADDR_TORQUE_ENABLE` and `ADDR_TORQUE_LIMIT`.
+    If torque is off or the limit is 0, return
+    `{"status": "error", "error": "joint <n> cannot move: torque off", "transient": false}`
+    (or `torque limit is 0`) instead of writing a goal. Never turn torque back on to fix it.
 - **Authoritative reference**: lerobot SO100m wiki
   <https://wiki.seeedstudio.com/lerobot_so100m/>.
 
@@ -155,8 +182,8 @@ produce bizarre mappings (commanding 45° → servo ends up at 105°).
 `shoulder_lift` (joint 2) holds the arm against gravity at full torque draw — STS3215 datasheet recommends 0–40 °C, but joint 2 runs 60–70 °C under sustained load (within absolute spec, above recommended). LeRobot has no gravity compensation. Rules:
 
 - **`arm_home()` parks in a gravity-neutral pose, not all-centered-at-2048.** Fold `elbow_flex` so the forearm's CoM sits over joint 2's rotation axis (≈1200 raw, but consult calibration). A straight arm at home puts joint 2 under peak holding load.
-- **`arm_rest()` disables torque on joints 2 and 3 for ~30 s** (write 0 to `ADDR_TORQUE_ENABLE` for those IDs, sleep, write 1 back). Daemon-callable cooldown.
-- **At 55 °C: trigger `arm_rest()` automatically.** Don't block other joints — return `{"status": "queued", "thermal_rest_active": true, "available_joints": [...], "retry_after_seconds": N}` for joint-2 calls during rest; calls to non-thermal joints proceed.
+- **`arm_rest()` disables torque on joints 2 and 3 to cool joint 2** (write 0 to `ADDR_TORQUE_ENABLE` for those IDs) and disarms the session. It never writes torque back on: after about 30 s of cooling, a person re-arms with `octopus arm on`. With torque off, the shoulder and elbow sag under gravity. Daemon-callable cooldown.
+- **At 55 °C: trigger `arm_rest()` automatically.** Return `{"status": "queued", "thermal_rest_active": true, "available_joints": [...], "retry_after_seconds": N}` for joint-2 calls during the cooling time. Because the rest disarms the session, every move after it gets the disarmed error until a person re-arms.
 - **Don't loop-command joint 2 to the same position.** Re-issuing the same goal under load is what cooks the motor.
 
 Python gotcha: if `arm_rest()` reads a module-level mutable (`_rest_start_time`, `_arm_busy`) it also writes, declare `global` at the top of the function — generators have repeatedly hit `UnboundLocalError` here.
@@ -183,6 +210,8 @@ catches the drop; users see a scary error even though the next call works.
   reconnect time). Only surface the error if the retry also fails.
 - The flag goes in the response *if and only if* both attempts failed, so
   callers can still distinguish "USB is genuinely stuck" from "one-shot flap."
+- A retry that follows a reconnect runs disarmed, so a move retried after a flap
+  returns the disarmed error instead of moving.
 
 ### Minimum set of arm tools to produce
 
@@ -194,7 +223,7 @@ remember "2 = shoulder_lift".
 - `arm_set_joint_angle(joint: int | str, angle: float, speed: int = 500, acc: int = 30)` — set one joint by ID or name. Set `ADDR_STS_GOAL_ACC` *before* `ADDR_GOAL_SPEED` *before* `ADDR_GOAL_POSITION`; the order matters because the servo applies the latest values when it sees the position write. `acc=30` is the smooth-motion default; `acc=0` uses maximum acceleration (jerky).
 - `arm_get_joint_angle(joint: int | str)` — read one joint's current angle
 - `arm_home()` — move to the **gravity-neutral rest pose** defined above, not raw 2048
-- `arm_rest()` — torque-off joints 2 and 3 briefly to cool joint 2 (see thermal rules)
+- `arm_rest()` — torque-off joints 2 and 3 to cool joint 2; leaves the session disarmed (see thermal rules)
 - `arm_set_all_joints(angles: dict | list[float])` — loop joint IDs, individual `write2ByteTxRx` per servo (NOT `GroupSyncWrite` — see §Bus rules)
 - `arm_read_status(joint: int | str = None)` — when `joint` is omitted, return per-joint
   diag for all 6. Having a no-arg default makes it useful from dashboards and
@@ -247,7 +276,7 @@ match** — even when extending tools, don't drop or rename these keys:
 
 `arm_read_status(joint=None)` → success (no-arg = all 6 joints):
 ```json
-{"status": "ok",
+{"status": "ok", "armed": false,
  "joints": [
    {"joint": 1, "joint_name": "shoulder_pan", "raw": 2048, "deg": 0.0,
     "temperature_c": 35, "load": 0, "torque_enabled": true,
@@ -286,9 +315,8 @@ arm tools self-healing without needing the daemon to restart the server.
 `_get_arm()` reconciliation rules:
 1. If a cached `port_handler` exists AND `port_handler.is_open` is truthy, return it.
 2. Otherwise, attempt to open the port (`PortHandler(device_port)`, `setBaudRate(1_000_000)`,
-   `openPort()`). On success: re-enable torque on motor IDs 2–6
-   (`write1ByteTxRx(handler, mid, 40, 1)` — joint 1 is disabled in the demo rig and
-   gets skipped per "Servo allocation"), cache the new handler, and return it.
+   `openPort()`). On success: mark the session disarmed, write nothing to the servos
+   (torque stays as they hold it), cache the new handler, and return it.
 3. On any exception during step 2 (SerialException, OSError "device or resource busy",
    `[TxRxResult] no status packet`, etc.): clear the cache (`port_handler = None`)
    and return `None`. The caller raises a `transient:true` error and the next call
@@ -305,17 +333,17 @@ Pseudocode sketch:
 
 ```python
 _port_handler = None  # module-level cache
+_armed = False        # only the manual re-arm sets this
 
 def _get_arm():
-    global _port_handler
+    global _port_handler, _armed
     if _port_handler is not None and getattr(_port_handler, "is_open", False):
         return _port_handler
+    _armed = False  # every open starts disarmed; no torque writes here
     try:
         ph = PortHandler(DEVICE_PORT)
         ph.openPort()
         ph.setBaudRate(1_000_000)
-        for mid in (2, 3, 4, 5, 6):  # joint 1 disabled in demo rig
-            packet.write1ByteTxRx(ph, mid, ADDR_TORQUE_ENABLE, 1)
         _port_handler = ph
         return _port_handler
     except Exception:
@@ -381,6 +409,7 @@ local-retry, and only true re-enumerations escalate to reprobe.
 
 ## Constraints
 
+- Do **not** command motion, write `ADDR_TORQUE_ENABLE = 1` or run `octopus arm on` from this step.
 - Do **not** re-run device discovery — the pipeline already did that. Trust identify.
 - Do **not** touch tools unrelated to the arm (camera, GPIO, Bluetooth, etc.).
 - Do **not** install pip packages from this step. The deploy stage handles deps.
