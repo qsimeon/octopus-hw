@@ -229,6 +229,8 @@ The four that matter most for understanding what makes Octopus structurally diff
 - **Servo #1 is hardware-disabled** in the demo rig — generated tools no-op joint 1 so the broken motor doesn't dominate demos
 - **No SYNC WRITE** on STS3215 — only individual `write_word` per servo (firmware bug)
 - Arm port is opened **lazily** via `_get_arm()` (NOT at module import) so the server can boot when the arm is unplugged
+- Every arm connection, including a reconnect, starts **disarmed**: opening the port writes nothing to the servos. A person re-arms with `octopus arm on` (each joint's goal is set to its present position, then torque comes on); `octopus arm off` disarms. Moves are refused while disarmed, or when a joint's torque is off or its torque limit is 0
+- The arm stage is opt-in (`[arm] enabled = false` in `octopus.toml`) and verifies with reads only. Generated arm tools must pass a simulated servo-bus check (`octopus/arm_check.py`) or the server is stopped and held down
 - `transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False)` is required on every `FastMCP()` so cloudflared's public Host header isn't rejected
 - Calibration file: `~/.cache/huggingface/lerobot/calibration/robots/so_follower/my_awsome_follower_arm.json`
 
