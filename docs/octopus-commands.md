@@ -55,6 +55,8 @@ octopus start
 
 Use this if the server crashed. Does NOT re-run the pipeline.
 
+Refuses to start while `_generated/arm/unsafe` exists, which means the generated arm tools failed the simulated servo-bus check. Fix them with `octopus run`, or delete the file once they pass.
+
 ---
 
 ## `octopus stop`
@@ -180,6 +182,20 @@ Does NOT regenerate `serve/server.py` or `deploy/connection.json` from scratch �
 
 ---
 
+## `octopus arm on` / `octopus arm off`
+**What it does**: Lets a person at the arm turn its motors on, or stop it accepting moves.
+
+Every arm connection starts disarmed, including the reconnect after a USB re-plug: opening the port writes nothing to the servos, and moves are refused.
+
+```bash
+octopus arm on    # within 2 minutes, the next arm tool call holds each joint where it is, then turns torque on
+octopus arm off   # the next arm tool call refuses moves until you run: octopus arm on
+```
+
+`arm on` sets each joint's goal to its present position before torque comes on, so the arm does not jump to an old target. Moves are also refused for any joint whose torque is off or whose torque limit is 0. `arm off` leaves torque as it is; the power switch is the way to stop the arm. `arm on` refuses while `_generated/arm/unsafe` exists.
+
+---
+
 ## `octopus chat`
 **What it does**: Opens an interactive agent session with full Octopus context.
 
@@ -256,16 +272,20 @@ octopus resume    # restart daemon
 octopus status    # verify both running
 ```
 
-### Quick arm test (bypass MCP)
+### Quick arm check (read only, bypasses MCP)
 ```bash
 cd ~/octopus
 uv run python3 -c "
 from scservo_sdk import PortHandler, PacketHandler
 p=PortHandler('/dev/ttyACM0'); p.openPort(); p.setBaudRate(1000000)
-ph=PacketHandler(0); ph.write2ByteTxRx(p,1,42,int(90/180*4095))
-print('Motor 1 → 90°: OK'); p.closePort()
+ph=PacketHandler(0)
+for j in range(2, 7):
+    pos, res, err = ph.read2ByteTxRx(p, j, 56)
+    print(f'joint {j}: position {pos}' if res == 0 else f'joint {j}: no reply')
+p.closePort()
 "
 ```
+This only reads each joint's present position (register 56); it writes nothing. To move the arm, use `octopus arm on` and the arm tools.
 
 ### SCP latest camera frame to Mac
 ```bash
