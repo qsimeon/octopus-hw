@@ -49,6 +49,10 @@ conditional — they only do work if the demo-specific hardware (self-perception
 robotic arm) is discovered. This split keeps the pipeline general while still giving
 the demo hardware reliable, curated support.
 
+## Command checks in simulation
+
+The [command check](docs/body-sense.md) judges whether a simulated device produced the requested result from its own readback. The offline experiment covers STS3215 joints and a virtual camera, with auditable verdicts and recent device health. It does not change deployed hardware behavior.
+
 ## Recorded demo
 
 [Watch the recorded reference-rig demo](https://octopusprotocol.ai/#demo). The public site does not operate the rig. To run Octopus on your own hardware, follow the setup below.

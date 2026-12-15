@@ -40,6 +40,7 @@ ADDR_PRESENT_POSITION = 56
 ADDR_PRESENT_LOAD = 60
 ADDR_PRESENT_VOLTAGE = 62
 ADDR_PRESENT_TEMPERATURE = 63
+ADDR_MOVING = 66
 
 STS3215_MODEL_NUMBER = 777
 MAX_SPEED_STEPS_PER_S = 3000  # what a goal speed of 0 ("as fast as possible") means here
@@ -58,6 +59,7 @@ class SimServo:
     regs: dict = field(default_factory=dict)
     unplugged: bool = False
     stop_at: float | None = None  # a fixed stop the joint cannot pass
+    frozen_readings: dict[int, int] | None = None
 
     def __post_init__(self) -> None:
         defaults = {
@@ -74,6 +76,12 @@ class SimServo:
             self.regs.setdefault(addr, value)
 
     def read(self, addr: int) -> int:
+        if self.frozen_readings is not None and addr in self.frozen_readings:
+            return self.frozen_readings[addr]
+        if addr == ADDR_MOVING:
+            goal = self.regs[ADDR_GOAL_POSITION]
+            stopped = self.stop_at is not None and abs(self.position - self.stop_at) < 1
+            return int(self.can_move() and abs(goal - self.position) > 1 and not stopped)
         if addr == ADDR_PRESENT_POSITION:
             return int(round(self.position))
         return self.regs.get(addr, 0)
@@ -107,6 +115,7 @@ class SimBus:
         if torque_on_at_power_up:
             for servo in self.servos.values():
                 servo.regs[ADDR_TORQUE_ENABLE] = 1
+        self.goal_routes: dict[int, int] = {}
         self.connected = True
         self.epoch = 0  # bumps on every USB drop; handles opened earlier stay dead
         self.opens = 0
@@ -141,6 +150,19 @@ class SimBus:
             servo.stop_at = servo.position if at is None else at
         elif fault == "unplugged":
             servo.unplugged = True
+        elif fault == "wrong_joint":
+            others = [sid for sid in self.servos if sid != servo_id]
+            if not others:
+                raise ValueError("wrong_joint needs a second joint")
+            other = others[0] if at is None else int(at)
+            if other not in others:
+                raise ValueError("wrong_joint destination must be a different joint")
+            self.goal_routes[servo_id] = other
+            self.goal_routes[other] = servo_id
+        elif fault == "frozen_readback":
+            addresses = (ADDR_PRESENT_POSITION, ADDR_PRESENT_LOAD, ADDR_PRESENT_VOLTAGE,
+                         ADDR_PRESENT_TEMPERATURE, ADDR_MOVING)
+            servo.frozen_readings = {addr: servo.read(addr) for addr in addresses}
         else:
             raise ValueError(f"unknown fault {fault!r}")
 
@@ -149,6 +171,10 @@ class SimBus:
         servo.regs[ADDR_TORQUE_LIMIT] = 1000
         servo.stop_at = None
         servo.unplugged = False
+        servo.frozen_readings = None
+        other = self.goal_routes.pop(servo_id, None)
+        if other is not None:
+            self.goal_routes.pop(other, None)
 
     def writes_to(self, addr: int, value: int | None = None, since_open: int = 0):
         return [w for w in self.writes
@@ -230,6 +256,13 @@ class _SimPacketHandler:
         if servo is None:
             return COMM_RX_TIMEOUT, 0
         value = int(data) & mask
+        if address == ADDR_GOAL_POSITION and scs_id in self.bus.goal_routes:
+            destination = self.bus.servos[self.bus.goal_routes[scs_id]]
+            if destination.unplugged:
+                return COMM_RX_TIMEOUT, 0
+            destination.regs[address] = value
+            self.bus.writes.append((port._open_number, scs_id, address, value, self.bus.phase))
+            return COMM_SUCCESS, 0
         if address == ADDR_TORQUE_ENABLE and value == 1 and servo.regs[ADDR_TORQUE_ENABLE] != 1:
             gap = servo.regs[ADDR_GOAL_POSITION] - servo.position
             self.bus.torque_on_events.append((scs_id, gap, self.bus.phase))

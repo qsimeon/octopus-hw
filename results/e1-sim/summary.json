@@ -1,0 +1,181 @@
+{
+  "conditions": [
+    {
+      "adapter": "arm",
+      "cannot_tell": 0,
+      "detection_rate": null,
+      "done": 200,
+      "fault": "none",
+      "median_time_to_verdict_s": 0.6,
+      "not_done": 0,
+      "trials": 200
+    },
+    {
+      "adapter": "arm",
+      "cannot_tell": 0,
+      "detection_rate": 1.0,
+      "done": 0,
+      "fault": "torque_off",
+      "median_time_to_verdict_s": 2.0,
+      "not_done": 200,
+      "trials": 200
+    },
+    {
+      "adapter": "arm",
+      "cannot_tell": 0,
+      "detection_rate": 1.0,
+      "done": 0,
+      "fault": "torque_limit_zero",
+      "median_time_to_verdict_s": 2.0,
+      "not_done": 200,
+      "trials": 200
+    },
+    {
+      "adapter": "arm",
+      "cannot_tell": 0,
+      "detection_rate": 1.0,
+      "done": 0,
+      "fault": "blocked",
+      "median_time_to_verdict_s": 2.0,
+      "not_done": 200,
+      "trials": 200
+    },
+    {
+      "adapter": "arm",
+      "cannot_tell": 0,
+      "detection_rate": 1.0,
+      "done": 0,
+      "fault": "unplugged",
+      "median_time_to_verdict_s": 2.0,
+      "not_done": 200,
+      "trials": 200
+    },
+    {
+      "adapter": "arm",
+      "cannot_tell": 0,
+      "detection_rate": 1.0,
+      "done": 0,
+      "fault": "wrong_joint",
+      "median_time_to_verdict_s": 2.0,
+      "not_done": 200,
+      "trials": 200
+    },
+    {
+      "adapter": "arm",
+      "cannot_tell": 200,
+      "detection_rate": 1.0,
+      "done": 0,
+      "fault": "frozen_readback",
+      "median_time_to_verdict_s": 2.0,
+      "not_done": 0,
+      "trials": 200
+    },
+    {
+      "adapter": "camera",
+      "cannot_tell": 0,
+      "detection_rate": null,
+      "done": 200,
+      "fault": "none",
+      "median_time_to_verdict_s": 0.2,
+      "not_done": 0,
+      "trials": 200
+    },
+    {
+      "adapter": "camera",
+      "cannot_tell": 200,
+      "detection_rate": 1.0,
+      "done": 0,
+      "fault": "frozen_frame",
+      "median_time_to_verdict_s": 0.5,
+      "not_done": 0,
+      "trials": 200
+    },
+    {
+      "adapter": "camera",
+      "cannot_tell": 0,
+      "detection_rate": 1.0,
+      "done": 0,
+      "fault": "black_frame",
+      "median_time_to_verdict_s": 0.5,
+      "not_done": 200,
+      "trials": 200
+    },
+    {
+      "adapter": "camera",
+      "cannot_tell": 200,
+      "detection_rate": 1.0,
+      "done": 0,
+      "fault": "missing_frame",
+      "median_time_to_verdict_s": 0.5,
+      "not_done": 0,
+      "trials": 200
+    }
+  ],
+  "confusion_matrix": {
+    "arm/blocked": {
+      "not_done:blocked": 200
+    },
+    "arm/frozen_readback": {
+      "cannot_tell:unchanged_readback": 200
+    },
+    "arm/none": {
+      "done": 200
+    },
+    "arm/torque_limit_zero": {
+      "not_done:torque_limit_zero": 200
+    },
+    "arm/torque_off": {
+      "not_done:torque_off": 200
+    },
+    "arm/unplugged": {
+      "not_done:no_response": 200
+    },
+    "arm/wrong_joint": {
+      "not_done:wrong_joint": 200
+    },
+    "camera/black_frame": {
+      "not_done:black_frame": 200
+    },
+    "camera/frozen_frame": {
+      "cannot_tell:stale_frame": 200
+    },
+    "camera/missing_frame": {
+      "cannot_tell:missing_readback": 200
+    },
+    "camera/none": {
+      "done": 200
+    }
+  },
+  "detection_definition": "non-done verdict; cannot_tell counts as detection, not a diagnosed failure",
+  "false_alarms": {
+    "clean_trials": 400,
+    "count": 0,
+    "rate": 0.0
+  },
+  "july_health": {
+    "devices": [
+      {
+        "cause": "torque_limit_zero",
+        "device": "joint_2",
+        "status": "not_done"
+      },
+      {
+        "cause": "torque_limit_zero",
+        "device": "joint_3",
+        "status": "not_done"
+      },
+      {
+        "cause": "torque_limit_zero",
+        "device": "joint_4",
+        "status": "not_done"
+      }
+    ],
+    "status": "degraded",
+    "summary": "Device completion is failed, uncertain, or not recently observed."
+  },
+  "median_time_to_verdict_s": 2.0,
+  "seed": 0,
+  "time_basis": "simulated seconds from command through last required readback",
+  "total_trials": 2200,
+  "trials_per_condition": 200
+}
