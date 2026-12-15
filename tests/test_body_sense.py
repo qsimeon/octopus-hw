@@ -38,6 +38,12 @@ def test_judge_requires_contiguous_settling_not_a_single_hit():
     assert verdict.to_dict()["observation"]["readings"][-1]["values"]["position"] == 10
 
 
+def test_retrospective_judgement_does_not_ignore_later_deviation():
+    observed = observation([10, 10, 10, 0, 0, 0])
+    verdict = judge(expectation(), observed)
+    assert (verdict.status, verdict.cause, verdict.elapsed) == ("not_done", "not_settled", 0.5)
+
+
 @pytest.mark.parametrize("values,times,status,cause", [
     ([10], [0.5], "not_done", "not_settled"),
     ([10, 10], [0.0, 0.5], "not_done", "not_settled"),
@@ -178,6 +184,12 @@ def test_constant_nonblack_frame_is_not_done(monkeypatch):
     monkeypatch.setattr(camera, "read", lambda: Frame(camera.now, (20, 20, 20, 20)))
     verdict = SimCameraAdapter(camera).capture()
     assert (verdict.status, verdict.cause) == ("not_done", "constant_frame")
+
+
+def test_late_valid_frame_is_not_misdiagnosed_as_constant():
+    verdict = SimCameraAdapter(SimCamera(latency=0.5)).capture()
+    assert (verdict.status, verdict.cause) == ("not_done", "not_settled")
+    assert verdict.observation.readings[-1].values["nonconstant"] == 1
 
 
 def test_camera_multiple_commands_have_new_timestamps():

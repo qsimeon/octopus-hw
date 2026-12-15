@@ -50,11 +50,13 @@ def _diagnose(expectation: Expectation, observation: Observation):
     last = observation.readings[-1].values
     if last["timestamp"] is None:
         return "cannot_tell", "missing_readback"
-    if last["timestamp"] == observation.before.values["timestamp"]:
+    if last["fresh_frame"] == 0:
         return "cannot_tell", "stale_frame"
-    if all(pixel == 0 for pixel in last["pixels"]):
-        return "not_done", "black_frame"
-    return "not_done", "constant_frame"
+    if last["nonconstant"] == 0:
+        if all(pixel == 0 for pixel in last["pixels"]):
+            return "not_done", "black_frame"
+        return "not_done", "constant_frame"
+    return "not_done", "not_settled"
 
 
 class SimCameraAdapter:

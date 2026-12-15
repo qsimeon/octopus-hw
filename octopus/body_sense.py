@@ -74,7 +74,7 @@ def judge(expectation: Expectation, observation: Observation,
         raise ValueError("sample_interval must be positive and finite")
     previous = -1.0
     settled_since = None
-    for reading in readings:
+    for index, reading in enumerate(readings):
         if (not math.isfinite(reading.elapsed) or reading.elapsed < 0
                 or reading.elapsed <= previous or reading.elapsed > expectation.deadline + 1e-9):
             raise ValueError("readings must be ordered within the command deadline")
@@ -84,7 +84,8 @@ def judge(expectation: Expectation, observation: Observation,
         if _matches(expectation, reading):
             if settled_since is None:
                 settled_since = reading.elapsed
-            if reading.elapsed - settled_since >= expectation.settle_window - 1e-9:
+            if (index == len(readings) - 1
+                    and reading.elapsed - settled_since >= expectation.settle_window - 1e-9):
                 return Verdict("done", None, reading.elapsed, expectation, observation)
         else:
             settled_since = None
