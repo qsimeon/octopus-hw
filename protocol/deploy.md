@@ -110,4 +110,5 @@ Replace `<HOST_IP>` and `<PORT>` with the actual values. This config can be past
 - Use port 7777 by default. If taken, try 8001, 8002.
 - Write the PID so the server can be stopped later with `kill $(cat _generated/deploy/server.pid)`.
 - If the server fails to start, set `"status": "error"` in the output and include the error message.
+- After you finish, the orchestrator connects to the server and lists its tools. It rewrites `connection.json` with what answered. If the server does not answer, the attempt fails and the reason is added to your log for the next attempt.
 - Create the `_generated/deploy/clients/` directory if it doesn't exist.

@@ -24,6 +24,8 @@ import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 
+from octopus import run_record
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -45,6 +47,7 @@ GENERATED_DIR = PROJECT_DIR / "_generated"
 PROTOCOL_DIR = PROJECT_DIR / "protocol"
 CONFIG_PATH = PROJECT_DIR / "octopus.toml"
 LOG_PATH = GENERATED_DIR / "octopus.log"
+RUN_RECORD_NAME = "run.json"
 SERVER_PID = GENERATED_DIR / "deploy" / "server.pid"
 DAEMON_PID = GENERATED_DIR / "daemon.pid"
 
@@ -292,6 +295,22 @@ def _remaining_stage_budget(stage: str, deadline: float, verbose: bool) -> float
     return remaining
 
 
+def _deploy_check(stage_dir: Path, config: dict, record: run_record.RunRecord,
+                  deadline: float | None = None) -> dict:
+    """The orchestrator, not the agent, decides whether the server is live."""
+    wait_s = config.get("deploy_live_wait_sec", 20)
+    if deadline is not None:
+        wait_s = max(0.0, min(wait_s, deadline - time.monotonic()))
+    try:
+        check = run_record.finish_deploy(stage_dir, wait_s=wait_s)
+    except Exception as exc:  # a broken check must fail the attempt, not the run
+        (stage_dir / "connection.json").unlink(missing_ok=True)
+        check = {"ok": False, "checked_at": run_record.utc_now(), "probe": None,
+                 "cause": f"the deploy check itself failed: {run_record.describe(exc)}"}
+    record.data["deploy"] = check
+    return check
+
+
 def run_pipeline(config: dict, max_attempts: int, edit_specs: bool,
                  resume: bool, verbose: bool,
                  stages: list[tuple[str, str]] | None = None) -> None:
@@ -299,7 +318,35 @@ def run_pipeline(config: dict, max_attempts: int, edit_specs: bool,
 
     `stages` defaults to the full STAGES list. Pass a subset to run a
     partial pipeline (e.g. probe + identify only, for `octopus reprobe`).
+    Every run leaves a record in _generated/run.json (reprobe-run.json for a
+    partial run; see octopus/run_record.py). The deploy stage passes only
+    when the orchestrator finds its MCP server answering with tools.
     """
+    name = RUN_RECORD_NAME if stages is None else "reprobe-" + RUN_RECORD_NAME
+    record = run_record.RunRecord(
+        GENERATED_DIR / name,
+        model=config.get("model", DEFAULT_MODEL),
+        agent_command=config.get("agent_command", "pi"),
+        planned_stages=[s for s, _ in (stages if stages is not None else STAGES)],
+        clock=time.monotonic,
+    )
+    try:
+        _run_stages(config, max_attempts, edit_specs, resume, verbose, stages, record)
+    except SystemExit:
+        record.finish("failed", failed_stage=record.current_stage,
+                      cause=record.cause or f"{record.current_stage} failed")
+        raise
+    record.finish("completed")
+    problems = run_record.check_record(record.data)
+    if problems:
+        log("pipeline", "run record problems: " + "; ".join(problems), verbose)
+    log("pipeline", "complete", verbose)
+    print(f"\nPipeline complete. Outputs in {GENERATED_DIR}/")
+
+
+def _run_stages(config: dict, max_attempts: int, edit_specs: bool, resume: bool,
+                verbose: bool, stages: list[tuple[str, str]] | None,
+                record: run_record.RunRecord) -> None:
     prev_path: Path | None = None
     stage_budget_sec = config.get("stage_budget_sec", 600)
     attempt_timeout_sec = config.get("stage_attempt_timeout_sec", 200)
@@ -309,17 +356,23 @@ def run_pipeline(config: dict, max_attempts: int, edit_specs: bool,
         stage_dir.mkdir(parents=True, exist_ok=True)
         out = stage_dir / filename
         agent_log = stage_dir / "agent.log"
+        record.current_stage = stage
 
-        # Resume: skip if output already exists
+        # Resume: skip if output already exists (deploy also needs a live server)
         if resume and out.exists() and out.stat().st_size > 0:
-            log("pipeline", f"{stage} resumed (output exists)", verbose)
-            prev_path = out
-            continue
+            if stage != "deploy" or _deploy_check(stage_dir, config, record)["ok"]:
+                log("pipeline", f"{stage} resumed (output exists)", verbose)
+                record.resumed(stage)
+                prev_path = out
+                continue
+            log("pipeline", f"{stage} output exists but its server is not live; rerunning", verbose)
 
         out.unlink(missing_ok=True)
+        record.stage(stage)
         deadline = time.monotonic() + stage_budget_sec
 
         for attempt in range(1, max_attempts + 1):
+            record.cause = f"{stage} exhausted its stage budget"
             _remaining_stage_budget(stage, deadline, verbose)
             log("pipeline", f"{stage} attempt {attempt}/{max_attempts}", verbose)
             t0 = time.monotonic()
@@ -337,12 +390,28 @@ def run_pipeline(config: dict, max_attempts: int, edit_specs: bool,
             except subprocess.TimeoutExpired:
                 out.unlink(missing_ok=True)
                 log("pipeline", f"{stage} attempt timed out", verbose)
+                record.attempt(stage, "timeout", time.monotonic() - t0)
                 _remaining_stage_budget(stage, deadline, verbose)
                 continue
 
             if time.monotonic() >= deadline:
                 out.unlink(missing_ok=True)
+                record.attempt(stage, "budget_exhausted", time.monotonic() - t0)
                 _remaining_stage_budget(stage, deadline, verbose)
+            if stage == "deploy" and out.exists() and out.stat().st_size > 0:
+                check = _deploy_check(stage_dir, config, record, deadline)
+                if time.monotonic() >= deadline:
+                    out.unlink(missing_ok=True)
+                    record.attempt(stage, "budget_exhausted", time.monotonic() - t0)
+                    _remaining_stage_budget(stage, deadline, verbose)
+                if not check["ok"]:
+                    out.unlink(missing_ok=True)
+                    record.attempt(stage, "not_live", time.monotonic() - t0, check["cause"])
+                    log("pipeline", f"deploy server not live: {check['cause']}", verbose)
+                    # The retry prompt quotes this log, so the agent sees the cause.
+                    with open(agent_log, "a", encoding="utf-8") as f:
+                        f.write(f"\n--- orchestrator check after this attempt ---\n{check['cause']}\n")
+                    continue
             elapsed = time.monotonic() - t0
             if out.exists() and out.stat().st_size > 0:
                 # Detect self-editing specs via git diff
@@ -354,18 +423,21 @@ def run_pipeline(config: dict, max_attempts: int, edit_specs: bool,
                 if diff.returncode != 0:
                     log("pipeline", f"{stage} agent edited {spec_path.name}", verbose)
                 log("pipeline", f"{stage} success ({elapsed:.1f}s)", verbose)
+                record.attempt(stage, "success", elapsed)
                 break
             else:
                 log("pipeline", f"{stage} output missing ({elapsed:.1f}s)", verbose)
+                record.attempt(stage, "output_missing", elapsed)
         else:
+            attempts = record.stage(stage)["attempts"]
+            record.cause = (attempts[-1].get("cause") if attempts else None) or \
+                f"{stage} produced no usable output in {max_attempts} attempts"
             log("pipeline", f"{stage} FAILED after {max_attempts} attempts", verbose)
-            print(f"FATAL: {stage} failed after {max_attempts} attempts", file=sys.stderr)
+            print(f"FATAL: {stage} failed after {max_attempts} attempts: {record.cause}",
+                  file=sys.stderr)
             sys.exit(1)
 
         prev_path = out
-
-    log("pipeline", "complete", verbose)
-    print(f"\nPipeline complete. Outputs in {GENERATED_DIR}/")
 
 
 # ---------------------------------------------------------------------------

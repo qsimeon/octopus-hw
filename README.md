@@ -53,6 +53,10 @@ the demo hardware reliable, curated support.
 
 The [command check](docs/body-sense.md) judges whether a simulated device produced the requested result from its own readback. The offline experiment covers STS3215 joints and a virtual camera, with auditable verdicts and recent device health. It does not change deployed hardware behavior.
 
+## Run records
+
+Every pipeline run leaves `_generated/run.json`: each stage's attempts with their measured durations, the outcome, and the cause when a run fails. The deploy stage counts as done only when the orchestrator itself reaches the MCP server and it lists its tools. The orchestrator then rewrites `connection.json` with the port and tool count that answered; the agent's own file stays beside it as `connection.agent.json`. When the server does not answer, the record names why (for example a refused connection or an HTTP error) and keeps the server's state and the end of its log. `python -m octopus.run_record` checks a record and lists anything incomplete or contradictory.
+
 ## Recorded demo
 
 [Watch the recorded reference-rig demo](https://octopusprotocol.ai/#demo). The public site does not operate the rig. To run Octopus on your own hardware, follow the setup below.
@@ -193,6 +197,7 @@ cloudflared tunnel run octopus  # runs persistently
 ```
 octopus/
   orchestrator.py     — RALPH loop + daemon + privileged steps
+  run_record.py       — run record and the deploy-stage server check
 protocol/
   probe.md            — Stage 1: hardware enumeration
   identify.md         — Stage 2: capability identification
