@@ -26,11 +26,11 @@ _generated/perceive/frames/
 # Plan 38 — large raw recordings (kept locally, not shipped)
 # Reference papers and slide exports — keep local, don't track or ship
 # Reproducible from scripts/pack_presentation.sh
-# Stray root-level copies that have appeared from editor / agent sessions —
-# the canonical locations are docs/INDEX.md and ~/.claude/plans/agent-brain.md
+# Stray root-level copies of planning files; the canonical index is docs/INDEX.md
 # Yile-shot reference clips — kept local as visual reference for demo-video
 CLAUDE.md
 dist/
+docs/*.zip
 docs/_chat.txt
 docs/demo-frames/agent-connect-claude.mov
 docs/demo-frames/arm-demo.mp4
@@ -78,7 +78,6 @@ docs/presentations/final demo/*.pptx
 docs/presentations/final demo/octopus-presentation-bundle/
 docs/presentations/Octopus Slide Draft.pdf
 docs/repo-map.md
-docs/WhatsApp Chat - Octopus.zip
 node_modules/
 ralph_log.jsonl
 ralph_output.log
