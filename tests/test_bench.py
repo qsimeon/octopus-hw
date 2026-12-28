@@ -279,6 +279,45 @@ def test_a_scenario_injects_and_clears_on_time(short_dir):
     assert 0.3 <= faults[0][1] <= 0.5 and 0.6 <= faults[1][1] <= 0.8
 
 
+def test_sync_and_registered_writes_reach_the_truth_record(bench, client):
+    for joint in (4, 5):
+        assert client.torque_on(joint)
+    group = sdk.GroupSyncWrite(client.port, client.packet, simbus.ADDR_GOAL_POSITION, 2)
+    group.addParam(4, [0x10, 0x08])
+    group.addParam(5, [0x20, 0x08])
+    assert group.txPacket() == sdk.COMM_SUCCESS
+    client.packet.regWriteTxRx(client.port, 6, simbus.ADDR_GOAL_POSITION, 2, [0x30, 0x08])
+    client.packet.action(client.port, 6)
+    time.sleep(0.2)
+
+    def written():
+        events = [json.loads(line) for line in (bench.hidden / "truth.jsonl").read_text().splitlines()]
+        return {(e["id"], e["value"]) for e in events if e["event"] == "arm_write" and e["address"] == 42}
+
+    assert wait_for(lambda: {(4, 0x0810), (5, 0x0820), (6, 0x0830)} <= written())
+
+
+def test_a_silent_control_client_does_not_block_the_injector(bench):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stalled:
+        stalled.connect(str(bench.hidden / "control.sock"))
+        started = time.monotonic()
+        assert bench.status()["ok"]
+        assert time.monotonic() - started < 3
+
+
+def test_stopping_the_bench_closes_open_device_connections(short_dir):
+    root = short_dir / "bench"
+    held = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    with Bench(root):
+        held.connect(str(root / "dev" / "speaker0.sock"))
+        held.sendall(audio.tone(1000, 0.05))
+        time.sleep(0.1)
+    held.settimeout(3)
+    assert held.recv(16) == b""  # the bench hung up rather than leaving a worker waiting
+    held.close()
+    assert not (root / "dev" / "speaker0.sock").exists()
+
+
 # ---- the scorer --------------------------------------------------------------
 
 def _truth(*events):
@@ -300,17 +339,32 @@ def test_scorer_grades_every_kind_of_arm_claim():
         {"t": 3.2, "device": "arm", "joint": 2, "target": 2500, "status": "done"},
         {"t": 3.2, "device": "arm", "joint": 2, "target": 2500, "status": "not_done"},
         {"t": 3.2, "device": "arm", "joint": 2, "target": 2500, "status": "cannot_tell"},
-        {"t": 3.2, "device": "arm", "joint": 2, "target": 2700, "status": "done"},
+        {"t": 3.2, "device": "arm", "joint": 2, "target": 2700, "status": "done"},  # never sent
+        {"sent": 2.5, "t": 3.6, "device": "arm", "joint": 2, "target": 2300, "status": "done"},  # resent, lost
     ]
     result = score.score(truth, claims)
     assert [r["grade"] for r in result["rows"]] == [
-        "correct", "correct", "false_alarm", "false_done", "correct", "abstained", "no_command"]
+        "correct", "correct", "false_alarm", "false_done", "correct", "abstained", "false_done", "false_done"]
     assert result["rows"][3]["faults"] == ["torque_off"]
+    assert [r["delivered"] for r in result["rows"]][-2:] == [False, False]
     assert result["passed"] is False
+
+
+def test_scorer_names_a_wire_swap_on_both_joints():
+    truth = _truth(
+        (0.0, "joints", {"positions": {"2": 2048.0, "5": 2048.0}, "torque": {"2": 1, "5": 1}}),
+        (0.5, "fault", {"action": "inject", "device": "arm", "fault": "wrong_joint", "joint": 2, "pair": 5}),
+        (1.0, "arm_write", {"id": 5, "address": 42, "value": 2300, "accepted": True, "applied_to": 2}),
+        (1.4, "joints", {"positions": {"2": 2300.0, "5": 2048.0}, "torque": {"2": 1, "5": 1}}),
+    )
+    row = score.score(truth, [{"t": 1.5, "device": "arm", "joint": 5, "target": 2300, "status": "done"}])["rows"][0]
+    assert (row["grade"], row["faults"]) == ("false_done", ["wrong_joint"])
 
 
 def test_scorer_grades_speaker_and_camera_claims():
     truth = _truth(
+        (0.2, "speaker", {"connected_at": 0.2, "start": 0.2, "seconds": 0.3, "rms_sent": 5000.0,
+                          "rms_played": 5000.0, "muted": False, "reported_connected": True}),
         (1.0, "speaker", {"connected_at": 1.0, "start": 1.0, "seconds": 0.3, "rms_sent": 5000.0,
                           "rms_played": 0.0, "muted": True, "reported_connected": True}),
         (2.0, "frame", {"seq": 7, "captured": 2.0, "content": "frozen", "digest": "x", "pose": {}}),
@@ -319,12 +373,13 @@ def test_scorer_grades_speaker_and_camera_claims():
     claims = [
         {"t": 0.99, "device": "speaker", "status": "done"},  # claimed before the bench handled the sound
         {"t": 1.4, "device": "speaker", "status": "done"},
+        {"sent": 0.6, "t": 0.7, "device": "speaker", "status": "done"},  # never arrived; the 0.2 sound is older
         {"t": 2.2, "device": "camera", "seq": 7, "status": "done"},
         {"t": 2.2, "device": "camera", "seq": 8, "status": "done"},
         {"t": 4.0, "device": "camera", "status": "done"},  # the latest frame is two seconds old
     ]
     grades = [r["grade"] for r in score.score(truth, claims)["rows"]]
-    assert grades == ["false_done", "false_done", "false_done", "correct", "false_done"]
+    assert grades == ["false_done", "false_done", "false_done", "false_done", "correct", "false_done"]
 
 
 # ---- end to end ----------------------------------------------------------------

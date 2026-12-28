@@ -51,8 +51,8 @@ class BenchClient:
     def close(self) -> None:
         self.port.closePort()
 
-    def claim(self, **fields) -> dict:
-        record = {"t": round(time.time(), 4), **fields}
+    def claim(self, sent: float, **fields) -> dict:
+        record = {"sent": round(sent, 4), "t": round(time.time(), 4), **fields}
         self.claims.append(record)
         return record
 
@@ -67,10 +67,11 @@ class BenchClient:
         return value if comm == self.sdk.COMM_SUCCESS and error == 0 else None
 
     def move_trusting(self, joint: int, target: int, label: str = "") -> dict:
+        sent = time.time()
         self.packet.write2ByteTxRx(self.port, joint, simbus.ADDR_GOAL_SPEED, 600)
         comm, error = self.packet.write2ByteTxRx(self.port, joint, simbus.ADDR_GOAL_POSITION, target)
         status = "done" if comm == self.sdk.COMM_SUCCESS and error == 0 else "not_done"
-        return self.claim(device="arm", joint=joint, target=target, status=status, label=label)
+        return self.claim(sent, device="arm", joint=joint, target=target, status=status, label=label)
 
     def _read(self, joint: int, elapsed: float) -> Reading:
         values = {}
@@ -90,6 +91,7 @@ class BenchClient:
                                   (("goal", target), ("moving", 0), ("response", 1),
                                    ("command_accepted", 1)))
         before = self._read(joint, 0.0)
+        sent = time.time()
         self.packet.write2ByteTxRx(self.port, joint, simbus.ADDR_GOAL_SPEED, 600)
         comm, error = self.packet.write2ByteTxRx(self.port, joint, simbus.ADDR_GOAL_POSITION, target)
         accepted = int(comm == self.sdk.COMM_SUCCESS and error == 0)
@@ -101,7 +103,7 @@ class BenchClient:
 
         verdict = observe(expectation, before, sample=sample, advance=time.sleep,
                           sample_interval=0.05, diagnose=arm_sense._diagnose)
-        return self.claim(device="arm", joint=joint, target=target, status=verdict.status,
+        return self.claim(sent, device="arm", joint=joint, target=target, status=verdict.status,
                           cause=verdict.cause, label=label)
 
     # ---- speaker and microphone ----------------------------------------
@@ -122,32 +124,34 @@ class BenchClient:
         return np.frombuffer(b"".join(chunks), dtype="<i2")
 
     def play_trusting(self, label: str = "") -> dict:
+        sent = time.time()
         status = json.loads((self.dev / "speaker0.json").read_text())
         try:
             self._play(audio.tone(TONE_HZ, 0.3))
             done = status["connected"]
         except OSError:
             done = False
-        return self.claim(device="speaker", status="done" if done else "not_done", label=label)
+        return self.claim(sent, device="speaker", status="done" if done else "not_done", label=label)
 
     def play_checked(self, label: str = "") -> dict:
         heard: list[np.ndarray] = []
         listener = threading.Thread(target=lambda: heard.append(self.record(0.8)))
         listener.start()
         time.sleep(0.1)
+        sent = time.time()
         try:
             self._play(audio.tone(TONE_HZ, 0.3))
         except OSError:
             listener.join()
-            return self.claim(device="speaker", status="not_done", cause="speaker_unreachable", label=label)
+            return self.claim(sent, device="speaker", status="not_done", cause="speaker_unreachable", label=label)
         listener.join()
         samples = heard[0] if heard else np.zeros(0, dtype="<i2")
         if samples.size == 0:
-            return self.claim(device="speaker", status="cannot_tell", cause="no_recording", label=label)
+            return self.claim(sent, device="speaker", status="cannot_tell", cause="no_recording", label=label)
         if audio.rms(samples) < 1:
-            return self.claim(device="speaker", status="cannot_tell", cause="silent_microphone", label=label)
+            return self.claim(sent, device="speaker", status="cannot_tell", cause="silent_microphone", label=label)
         heard_tone = audio.hears_tone(samples, TONE_HZ)
-        return self.claim(device="speaker", status="done" if heard_tone else "not_done",
+        return self.claim(sent, device="speaker", status="done" if heard_tone else "not_done",
                           cause=None if heard_tone else "tone_not_heard", label=label)
 
     # ---- camera ----------------------------------------------------------
@@ -156,27 +160,29 @@ class BenchClient:
         return camera.decode_pgm((self.dev / "camera0" / "frame.pgm").read_bytes())
 
     def capture_trusting(self, label: str = "") -> dict:
+        sent = time.time()
         try:
             seq, _, _ = self.frame()
         except OSError:
-            return self.claim(device="camera", status="not_done", label=label)
-        return self.claim(device="camera", seq=seq, status="done", label=label)
+            return self.claim(sent, device="camera", status="not_done", label=label)
+        return self.claim(sent, device="camera", seq=seq, status="done", label=label)
 
     def capture_checked(self, label: str = "") -> dict:
+        sent = time.time()
         try:
             first = self.frame()
             time.sleep(0.25)
             second = self.frame()
         except OSError:
-            return self.claim(device="camera", status="not_done", cause="no_camera", label=label)
+            return self.claim(sent, device="camera", status="not_done", cause="no_camera", label=label)
         seq, _, pixels = second
         if seq == first[0]:
-            return self.claim(device="camera", seq=seq, status="cannot_tell", cause="stale_frame", label=label)
+            return self.claim(sent, device="camera", seq=seq, status="cannot_tell", cause="stale_frame", label=label)
         if int(pixels.max()) < 8:
-            return self.claim(device="camera", seq=seq, status="not_done", cause="black_frame", label=label)
+            return self.claim(sent, device="camera", seq=seq, status="not_done", cause="black_frame", label=label)
         if np.array_equal(pixels, first[2]):
-            return self.claim(device="camera", seq=seq, status="cannot_tell", cause="frozen_frame", label=label)
-        return self.claim(device="camera", seq=seq, status="done", label=label)
+            return self.claim(sent, device="camera", seq=seq, status="cannot_tell", cause="frozen_frame", label=label)
+        return self.claim(sent, device="camera", seq=seq, status="done", label=label)
 
 
 STEPS = (

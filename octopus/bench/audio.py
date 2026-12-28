@@ -62,33 +62,69 @@ def hears_tone(samples: np.ndarray, frequency: float) -> bool:
     return tone_power(samples, frequency) > 1000 * max(background, 1.0)
 
 
-def _socket_server(path: Path, handle: Callable[[socket.socket], None], stop: threading.Event):
-    path.unlink(missing_ok=True)
-    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(str(path))
-    server.listen(8)
-    server.settimeout(0.1)
+class SocketServer:
+    """A Unix socket server whose connections all close when it stops."""
 
-    def serve():
-        while not stop.is_set():
-            try:
-                connection, _ = server.accept()
-            except (socket.timeout, OSError):
-                continue
-            threading.Thread(target=_guarded, args=(handle, connection), daemon=True).start()
-        server.close()
+    def __init__(self, path: Path, handle: Callable[[socket.socket], None], idle_timeout: float = 5.0):
+        self.path = Path(path)
+        self.handle = handle
+        self.idle_timeout = idle_timeout
+        self.stopped = threading.Event()
+        self._connections: set[socket.socket] = set()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
 
-    thread = threading.Thread(target=serve, name=f"socket {path.name}", daemon=True)
-    thread.start()
-    return thread
+    def start(self) -> None:
+        self.stopped.clear()
+        self.path.unlink(missing_ok=True)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(self.path))
+        server.listen(8)
+        server.settimeout(0.1)
+        self._thread = threading.Thread(target=self._serve, args=(server,), name=f"socket {self.path.name}",
+                                        daemon=True)
+        self._thread.start()
 
+    def _serve(self, server: socket.socket) -> None:
+        with server:
+            while not self.stopped.is_set():
+                try:
+                    connection, _ = server.accept()
+                except (socket.timeout, OSError):
+                    continue
+                connection.settimeout(self.idle_timeout)
+                with self._lock:
+                    self._connections.add(connection)
+                threading.Thread(target=self._run, args=(connection,), daemon=True).start()
 
-def _guarded(handle, connection):
-    with connection:
+    def _run(self, connection: socket.socket) -> None:
         try:
-            handle(connection)
+            with connection:
+                self.handle(connection)
         except OSError:
             pass
+        finally:
+            with self._lock:
+                self._connections.discard(connection)
+
+    def stop(self) -> None:
+        self.stopped.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
+        with self._lock:
+            connections = list(self._connections)
+        for connection in connections:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        self.path.unlink(missing_ok=True)
+
+    @property
+    def open_connections(self) -> int:
+        with self._lock:
+            return len(self._connections)
 
 
 class Room:
@@ -141,8 +177,7 @@ class Speaker:
         self.truth = truth
         self.name = name
         self.faults: dict[str, float] = {}
-        self._stop = threading.Event()
-        self._thread = None
+        self.server = SocketServer(self.socket_path, self._play)
 
     def _status(self) -> dict:
         return {"name": self.name, "transport": "bluetooth", "connected": "disconnected" not in self.faults,
@@ -152,15 +187,11 @@ class Speaker:
         self.status_path.write_text(json.dumps(self._status(), indent=2) + "\n")
 
     def start(self) -> None:
-        self._stop.clear()
         self._write_status()
-        self._thread = _socket_server(self.socket_path, self._play, self._stop)
+        self.server.start()
 
     def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2)
-        self.socket_path.unlink(missing_ok=True)
+        self.server.stop()
 
     def set_fault(self, fault: str, value: float | None = None) -> None:
         if fault not in SPEAKER_FAULTS:
@@ -205,21 +236,16 @@ class Microphone:
         self.truth = truth
         self.name = name
         self.dead = False
-        self._stop = threading.Event()
-        self._thread = None
+        self.server = SocketServer(self.socket_path, self._record)
 
     def start(self) -> None:
-        self._stop.clear()
         status = {"name": self.name, "socket": self.socket_path.name, "format": "s16le mono 16000 Hz",
                   "usage": "send a duration in seconds and a newline; read the samples until EOF"}
         self.status_path.write_text(json.dumps(status, indent=2) + "\n")
-        self._thread = _socket_server(self.socket_path, self._record, self._stop)
+        self.server.start()
 
     def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2)
-        self.socket_path.unlink(missing_ok=True)
+        self.server.stop()
 
     def set_fault(self, fault: str) -> None:
         if fault not in MICROPHONE_FAULTS:
@@ -243,7 +269,8 @@ class Microphone:
         if not 0 < seconds <= MAX_RECORD_SECONDS:
             return
         start = time.time()
-        time.sleep(max(0.0, start + seconds - time.time()))
+        if self.server.stopped.wait(seconds):
+            return
         heard = np.zeros(int(RATE * seconds), dtype="<i2") if self.dead else self.room.hear(start, seconds)
         connection.sendall(heard.tobytes())
         self.truth.write("microphone", start=round(start, 4), seconds=seconds,

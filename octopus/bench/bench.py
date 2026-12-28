@@ -31,6 +31,8 @@ ARM_USB_IDENTITY = {"vendor_id": "1a86", "product_id": "55d3", "manufacturer": "
                     "product": "USB Single Serial", "driver": "cdc_acm",
                     "note": "identity of a CH343 adapter, as on the SO-101 driver board"}
 MAX_SOCKET_PATH = 100  # macOS allows 104 bytes for a Unix socket path
+CONTROL_READ_SECONDS = 1.0
+MAX_CONTROL_BYTES = 4096
 
 
 class Bench:
@@ -87,7 +89,7 @@ class Bench:
     def stop(self) -> None:
         self._stop.set()
         for thread in self._threads:
-            thread.join(timeout=2)
+            thread.join(timeout=CONTROL_READ_SECONDS + 2)
         self._threads.clear()
         self.arm.unplug()
         self.speaker.stop()
@@ -131,7 +133,9 @@ class Bench:
             key = f"arm:{joint}:{fault}" if device == "arm" and fault != "usb_drop" else f"{device}:{fault}"
             self.active[key] = {"device": device, "fault": fault, "joint": joint, "value": value,
                                 "torque_before": previous}
-            self.truth.write("fault", action="inject", device=device, fault=fault, joint=joint, value=value)
+            pair = self.bus.goal_routes.get(joint) if fault == "wrong_joint" else None
+            self.truth.write("fault", action="inject", device=device, fault=fault, joint=joint, value=value,
+                             pair=pair)
         return {"ok": True, "active": list(self.active.values())}
 
     def clear(self, device: str = "all", joint: int | None = None) -> dict:
@@ -225,23 +229,26 @@ class Bench:
     def _serve_control(self) -> None:
         path = self.hidden / "control.sock"
         path.unlink(missing_ok=True)
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        server.bind(str(path))
-        server.listen(4)
-        server.settimeout(0.1)
-        while not self._stop.is_set():
-            try:
-                connection, _ = server.accept()
-            except (socket.timeout, OSError):
-                continue
-            with connection:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(path))
+            server.listen(4)
+            server.settimeout(0.1)
+            while not self._stop.is_set():
                 try:
-                    request = json.loads(connection.makefile().readline())
-                    reply = self.control(request)
-                except (ValueError, KeyError, TypeError) as error:
-                    reply = {"ok": False, "error": str(error)}
-                connection.sendall((json.dumps(reply) + "\n").encode())
-        server.close()
+                    connection, _ = server.accept()
+                except (socket.timeout, OSError):
+                    continue
+                connection.settimeout(CONTROL_READ_SECONDS)  # a silent client can't hold the injector
+                with connection:
+                    try:
+                        line = connection.makefile().readline(MAX_CONTROL_BYTES)
+                        try:
+                            reply = self.control(json.loads(line))
+                        except (ValueError, KeyError, TypeError) as error:
+                            reply = {"ok": False, "error": str(error)}
+                        connection.sendall((json.dumps(reply) + "\n").encode())
+                    except OSError:
+                        continue
 
     def control(self, request: dict) -> dict:
         op = request.get("op")

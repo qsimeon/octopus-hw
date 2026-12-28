@@ -38,7 +38,7 @@ flowchart LR
 | Speaker | `dev/speaker0.sock` takes 16 kHz mono 16-bit samples; `speaker0.json` is the status a Bluetooth stack would show | The room plays what arrives, unless the speaker is muted. |
 | Microphone | `dev/mic0.sock`: send a duration in seconds and a newline, then read the samples | The room's sound over that time: the speaker's actual output, the hum of any servo that moved, and room noise. |
 
-Simulated time runs with the wall clock. The bench runs as its own process because the vendor servo SDK waits for replies in a busy loop, which would starve the bench's clock inside one Python process.
+Simulated time runs with the wall clock. The bench runs as its own process because the vendor servo SDK waits for replies in a busy loop, which would starve the bench's clock inside one Python process. Stopping the bench closes every open device connection, and a control client that connects and stays silent is dropped after a second.
 
 ## Faults
 
@@ -56,7 +56,7 @@ Faults are injected while the bench runs, from another terminal or from a scenar
 
 `hidden/truth.jsonl` has one JSON line per event: every register write with the joint it actually reached, the true joint positions whenever they change, every frame with its content (`scene`, `frozen`, `black` or `away`), every sound as sent and as played, every recording, and every fault injected or cleared.
 
-A client's claims are JSON lines too, one per command, with `done`, `not_done` or `cannot_tell`. `python -m octopus.bench score` grades each claim as correct, a false done, a false alarm, an abstention, or a claim about a command the truth record doesn't contain. A run passes with no false done, false alarm or unsupported claim. A `done` claim about a move gets one second for the joint to land; the other two are judged at the moment of the claim.
+A client's claims are JSON lines too, one per command, with the time the command was sent, the time of the claim, and `done`, `not_done` or `cannot_tell`. `python -m octopus.bench score` grades each claim as correct, a false done, a false alarm or an abstention. A run passes with no false done and no false alarm. A command counts only if it reached the device between being sent and the claim, so a move to an unplugged adapter or a sound sent to a disconnected speaker did not happen, whatever came before it. A `done` claim about a move gets one second for the joint to land; the other two are judged at the moment of the claim. A wire swap is named on both joints it affects.
 
 ## Running it
 

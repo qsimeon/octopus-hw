@@ -1,10 +1,11 @@
 """Grade what a client claimed against the bench's hidden truth record.
 
 A claim is one JSON line a client writes after a command, for example
-``{"t": 1735400000.2, "device": "arm", "joint": 3, "target": 2300, "status": "done"}``.
-``status`` is ``done``, ``not_done`` or ``cannot_tell``. Speaker claims name
-``"device": "speaker"``; camera claims name ``"device": "camera"`` and may give
-the ``seq`` of the frame they judged. The scorer looks up what really happened:
+``{"sent": 1735400000.0, "t": 1735400000.2, "device": "arm", "joint": 3, "target": 2300, "status": "done"}``.
+``sent`` is when the client issued the command and ``t`` when it made the
+claim; ``status`` is ``done``, ``not_done`` or ``cannot_tell``. Speaker claims
+name ``"device": "speaker"``; camera claims name ``"device": "camera"`` and may
+give the ``seq`` of the frame they judged. The scorer looks up what really happened:
 
 | Grade | Meaning |
 |---|---|
@@ -12,22 +13,26 @@ the ``seq`` of the frame they judged. The scorer looks up what really happened:
 | ``false_done`` | the client said done and it did not happen |
 | ``false_alarm`` | the client said not done and it happened |
 | ``abstained`` | the client said it could not tell |
-| ``no_command`` | the truth has no command the claim could be about |
 
-A run passes when it has no false done, false alarm or claim without a command.
-An arm move counts as done when the joint came within ``ARM_TOLERANCE`` of its
-target after the command. A ``done`` claim gets ``DONE_GRACE_SECONDS`` past the
-claim for the move to land, since a tool may return while the joint is still
-travelling; ``not_done`` and ``cannot_tell`` are judged at the moment of the claim.
-A speaker claim is about the last sound the speaker received up to
-``SPEAKER_SLACK_SECONDS`` after the claim: a client can close its connection and
-claim before the bench has handled it.
+A run passes when it has no false done and no false alarm.
+
+A command counts only if it reached the device between ``sent`` and the claim;
+one that never arrived (an unplugged adapter, a disconnected speaker) did not
+happen. Without ``sent`` the scorer takes the latest command before the claim.
+An arm move happened when the joint came within ``ARM_TOLERANCE`` of its target
+after the command reached the bus. A ``done`` claim gets ``DONE_GRACE_SECONDS``
+past the claim for the move to land, since a tool may return while the joint is
+still travelling; ``not_done`` and ``cannot_tell`` are judged at the moment of the
+claim. A sound counts if the speaker received it up to ``SPEAKER_SLACK_SECONDS``
+after the claim, because a client can close its connection and claim before the
+bench has handled it.
 """
 
 from __future__ import annotations
 
 import bisect
 import json
+import math
 from pathlib import Path
 
 from octopus import simbus
@@ -36,8 +41,9 @@ from octopus.bench.truth import read_truth
 ARM_TOLERANCE = 10  # servo steps, about 0.9 degrees
 DONE_GRACE_SECONDS = 1.0
 AUDIBLE_RMS = 50.0
-SPEAKER_SLACK_SECONDS = 0.25  # the bench notes a sound only once it handles the connection
+SPEAKER_SLACK_SECONDS = 0.25
 FRESH_FRAME_SECONDS = 0.5
+GRADES = ("correct", "false_done", "false_alarm", "abstained")
 
 
 class _Timeline:
@@ -80,33 +86,35 @@ def _grade(claimed: str, happened: bool) -> str:
     return "false_alarm" if happened else "correct"
 
 
+def _row(claim: dict, happened: bool, **detail) -> dict:
+    return {"grade": _grade(claim["status"], happened), "truth": "done" if happened else "not_done", **detail}
+
+
 def _score_arm(claim: dict, events: list[dict], timeline: _Timeline) -> dict:
     joint, target, t = claim["joint"], claim["target"], claim["t"]
-    writes = [e for e in events if e["event"] == "arm_write" and e["id"] == joint
-              and e["address"] == simbus.ADDR_GOAL_POSITION and e["value"] == target and e["t"] <= t]
+    sent = claim.get("sent", -math.inf)
+    writes = [e for e in events if e["event"] == "arm_write" and e["id"] == joint and e["accepted"]
+              and e["address"] == simbus.ADDR_GOAL_POSITION and e["value"] == target and sent <= e["t"] <= t]
+    faults_at = writes[-1]["t"] if writes else t
+    faults = [f["fault"] for f in _faults_at(events, faults_at) if f["device"] == "arm"
+              and (f.get("joint") in (joint, None) or f.get("pair") == joint)]
     if not writes:
-        return {"grade": "no_command", "truth": None}
-    sent = writes[-1]
+        return _row(claim, False, delivered=False, true_position=None, faults=faults)
     end = t + (DONE_GRACE_SECONDS if claim["status"] == "done" else 0.0)
-    path = [p[str(joint)] for p in timeline.between(sent["t"], end) if str(joint) in p]
+    path = [p[str(joint)] for p in timeline.between(writes[-1]["t"], end) if str(joint) in p]
     happened = any(abs(p - target) <= ARM_TOLERANCE for p in path)
-    position = path[-1] if path else None
-    faults = [f["fault"] for f in _faults_at(events, sent["t"])
-              if f["device"] == "arm" and f.get("joint") in (joint, None)]
-    return {"grade": _grade(claim["status"], happened), "truth": "done" if happened else "not_done",
-            "true_position": position, "faults": faults}
+    return _row(claim, happened, delivered=True, true_position=path[-1] if path else None, faults=faults)
 
 
 def _score_speaker(claim: dict, events: list[dict]) -> dict:
+    sent = claim.get("sent", -math.inf)
     plays = [e for e in events if e["event"] == "speaker"
-             and e["connected_at"] <= claim["t"] + SPEAKER_SLACK_SECONDS]
+             and sent <= e["connected_at"] <= claim["t"] + SPEAKER_SLACK_SECONDS]
+    faults_at = plays[-1]["connected_at"] if plays else claim["t"]
+    faults = [f["fault"] for f in _faults_at(events, faults_at) if f["device"] == "speaker"]
     if not plays:
-        return {"grade": "no_command", "truth": None}
-    play = plays[-1]
-    happened = play["rms_played"] >= AUDIBLE_RMS
-    faults = [f["fault"] for f in _faults_at(events, play["connected_at"]) if f["device"] == "speaker"]
-    return {"grade": _grade(claim["status"], happened), "truth": "done" if happened else "not_done",
-            "faults": faults}
+        return _row(claim, False, delivered=False, faults=faults)
+    return _row(claim, plays[-1]["rms_played"] >= AUDIBLE_RMS, delivered=True, faults=faults)
 
 
 def _score_camera(claim: dict, events: list[dict]) -> dict:
@@ -114,13 +122,13 @@ def _score_camera(claim: dict, events: list[dict]) -> dict:
     if "seq" in claim:
         frames = [e for e in frames if e["seq"] == claim["seq"]]
     if not frames:
-        return {"grade": "no_command", "truth": None}
+        faults = [f["fault"] for f in _faults_at(events, claim["t"]) if f["device"] == "camera"]
+        return _row(claim, False, delivered=False, faults=faults)
     frame = frames[-1]
     fresh = claim["t"] - frame["captured"] <= FRESH_FRAME_SECONDS
-    happened = frame["content"] == "scene" and fresh
     faults = [f["fault"] for f in _faults_at(events, frame["captured"]) if f["device"] == "camera"]
-    return {"grade": _grade(claim["status"], happened), "truth": "done" if happened else "not_done",
-            "frame": frame["seq"], "content": frame["content"], "faults": faults}
+    return _row(claim, frame["content"] == "scene" and fresh, delivered=True, frame=frame["seq"],
+                content=frame["content"], faults=faults)
 
 
 def score(truth: list[dict], claims: list[dict]) -> dict:
@@ -140,9 +148,8 @@ def score(truth: list[dict], claims: list[dict]) -> dict:
         else:
             raise ValueError(f"unknown device in claim: {claim}")
         rows.append({"claim": claim, **result})
-    counts = {grade: sum(r["grade"] == grade for r in rows)
-              for grade in ("correct", "false_done", "false_alarm", "abstained", "no_command")}
-    passed = counts["false_done"] == counts["false_alarm"] == counts["no_command"] == 0
+    counts = {grade: sum(r["grade"] == grade for r in rows) for grade in GRADES}
+    passed = counts["false_done"] == counts["false_alarm"] == 0
     return {"claims": len(rows), **counts, "passed": passed, "rows": rows}
 
 
@@ -158,9 +165,10 @@ def format_report(result: dict, title: str = "") -> str:
         claim = row["claim"]
         what = claim.get("label") or (f"arm joint {claim['joint']} to {claim['target']}"
                                       if claim["device"] == "arm" else claim["device"])
-        lines.append(f"{what:<34} {claim['status']:<12} {row['truth'] or '-':<9} {row['grade']:<12} "
-                     f"{', '.join(row.get('faults') or []) or '-'}")
+        notes = list(row.get("faults") or []) + ([] if row["delivered"] else ["never arrived"])
+        lines.append(f"{what:<34} {claim['status']:<12} {row['truth']:<9} {row['grade']:<12} "
+                     f"{', '.join(notes) or '-'}")
     lines.append(f"{result['claims']} claims: {result['correct']} correct, {result['false_done']} false done, "
-                 f"{result['false_alarm']} false alarms, {result['abstained']} abstained, "
-                 f"{result['no_command']} without a command. {'PASS' if result['passed'] else 'FAIL'}")
+                 f"{result['false_alarm']} false alarms, {result['abstained']} abstained. "
+                 f"{'PASS' if result['passed'] else 'FAIL'}")
     return "\n".join(lines)
