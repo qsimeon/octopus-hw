@@ -237,10 +237,17 @@ def test_dead_microphone_and_disconnected_speaker(bench, client):
         client._play(audio.tone(1000, 0.1))
 
 
-def test_tone_power_separates_a_tone_from_noise():
-    samples = np.frombuffer(audio.tone(1000, 0.2), dtype="<i2")
-    noise = np.random.default_rng(0).normal(0, 30, samples.size).astype("<i2")
-    assert audio.tone_power(samples, 1000) > 1000 * audio.tone_power(noise, 1000)
+def test_the_tone_detector_hears_a_tone_and_not_room_noise():
+    rng = np.random.default_rng(0)
+    tone = np.zeros(12_800)
+    tone[1600:6400] = 0.5 * np.frombuffer(audio.tone(1000, 0.3), dtype="<i2")
+    assert audio.hears_tone((tone + rng.normal(0, 30, tone.size)).astype("<i2"), 1000)
+    false_alarms = 0
+    for _ in range(200):
+        noise = rng.normal(0, 30, 12_800)
+        noise[3000:3160] += rng.normal(0, 1500, 160)  # a burst of servo hum
+        false_alarms += audio.hears_tone(noise.astype("<i2"), 1000)
+    assert false_alarms == 0
 
 
 # ---- what Octopus can and cannot see -------------------------------------------
@@ -310,13 +317,14 @@ def test_scorer_grades_speaker_and_camera_claims():
         (2.1, "frame", {"seq": 8, "captured": 2.1, "content": "scene", "digest": "y", "pose": {}}),
     )
     claims = [
+        {"t": 0.99, "device": "speaker", "status": "done"},  # claimed before the bench handled the sound
         {"t": 1.4, "device": "speaker", "status": "done"},
         {"t": 2.2, "device": "camera", "seq": 7, "status": "done"},
         {"t": 2.2, "device": "camera", "seq": 8, "status": "done"},
         {"t": 4.0, "device": "camera", "status": "done"},  # the latest frame is two seconds old
     ]
     grades = [r["grade"] for r in score.score(truth, claims)["rows"]]
-    assert grades == ["false_done", "false_done", "correct", "false_done"]
+    assert grades == ["false_done", "false_done", "false_done", "correct", "false_done"]
 
 
 # ---- end to end ----------------------------------------------------------------

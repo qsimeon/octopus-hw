@@ -48,6 +48,20 @@ def tone_power(samples: np.ndarray, frequency: float) -> float:
     return (s1 * s1 + s2 * s2 - coefficient * s1 * s2) / samples.size
 
 
+REFERENCE_HZ = (1310.0, 1470.0, 1730.0, 2110.0, 2470.0, 2930.0, 3310.0, 3730.0)
+
+
+def hears_tone(samples: np.ndarray, frequency: float) -> bool:
+    """True when ``frequency`` stands far above the room's noise at eight other frequencies.
+
+    One reference frequency is not enough: the power of noise at two
+    frequencies varies so much that one is a hundred times the other in about
+    one recording in a hundred. The median of eight is steady.
+    """
+    background = float(np.median([tone_power(samples, f) for f in REFERENCE_HZ]))
+    return tone_power(samples, frequency) > 1000 * max(background, 1.0)
+
+
 def _socket_server(path: Path, handle: Callable[[socket.socket], None], stop: threading.Event):
     path.unlink(missing_ok=True)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

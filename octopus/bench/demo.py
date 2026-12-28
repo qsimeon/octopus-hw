@@ -142,13 +142,11 @@ class BenchClient:
             return self.claim(device="speaker", status="not_done", cause="speaker_unreachable", label=label)
         listener.join()
         samples = heard[0] if heard else np.zeros(0, dtype="<i2")
-        signal = audio.tone_power(samples, TONE_HZ)
-        background = audio.tone_power(samples, 1730.0)
         if samples.size == 0:
             return self.claim(device="speaker", status="cannot_tell", cause="no_recording", label=label)
         if audio.rms(samples) < 1:
             return self.claim(device="speaker", status="cannot_tell", cause="silent_microphone", label=label)
-        heard_tone = signal > 100 * max(background, 1.0)
+        heard_tone = audio.hears_tone(samples, TONE_HZ)
         return self.claim(device="speaker", status="done" if heard_tone else "not_done",
                           cause=None if heard_tone else "tone_not_heard", label=label)
 

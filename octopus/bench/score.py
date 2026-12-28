@@ -19,6 +19,9 @@ An arm move counts as done when the joint came within ``ARM_TOLERANCE`` of its
 target after the command. A ``done`` claim gets ``DONE_GRACE_SECONDS`` past the
 claim for the move to land, since a tool may return while the joint is still
 travelling; ``not_done`` and ``cannot_tell`` are judged at the moment of the claim.
+A speaker claim is about the last sound the speaker received up to
+``SPEAKER_SLACK_SECONDS`` after the claim: a client can close its connection and
+claim before the bench has handled it.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ from octopus.bench.truth import read_truth
 ARM_TOLERANCE = 10  # servo steps, about 0.9 degrees
 DONE_GRACE_SECONDS = 1.0
 AUDIBLE_RMS = 50.0
+SPEAKER_SLACK_SECONDS = 0.25  # the bench notes a sound only once it handles the connection
 FRESH_FRAME_SECONDS = 0.5
 
 
@@ -94,7 +98,8 @@ def _score_arm(claim: dict, events: list[dict], timeline: _Timeline) -> dict:
 
 
 def _score_speaker(claim: dict, events: list[dict]) -> dict:
-    plays = [e for e in events if e["event"] == "speaker" and e["connected_at"] <= claim["t"]]
+    plays = [e for e in events if e["event"] == "speaker"
+             and e["connected_at"] <= claim["t"] + SPEAKER_SLACK_SECONDS]
     if not plays:
         return {"grade": "no_command", "truth": None}
     play = plays[-1]
