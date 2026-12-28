@@ -53,6 +53,8 @@ the demo hardware reliable, curated support.
 
 The [command check](docs/body-sense.md) judges whether a simulated device produced the requested result from its own readback. The offline experiment covers STS3215 joints and a virtual camera, with auditable verdicts and recent device health. It does not change deployed hardware behavior.
 
+The [simulated bench](docs/bench.md) is a rig made of software: an arm on a serial port, a camera, a speaker and a microphone, with a hidden record of what each device really did, a fault injector and a scorer. `python -m octopus.bench demo` scores a client that trusts each reply against one that checks each result.
+
 ## Run records
 
 Every pipeline run leaves `_generated/run.json`: each stage's attempts with their measured durations, the outcome, and the cause when a run fails. The deploy stage counts as done only when the orchestrator itself reaches the MCP server and it lists its tools. The orchestrator then rewrites `connection.json` with the port and tool count that answered; the agent's own file stays beside it as `connection.agent.json`. When the server does not answer, the record names why (for example a refused connection or an HTTP error) and keeps the server's state and the end of its log. `python -m octopus.run_record` checks a record and lists anything incomplete or contradictory.
@@ -198,6 +200,7 @@ cloudflared tunnel run octopus  # runs persistently
 octopus/
   orchestrator.py     — RALPH loop + daemon + privileged steps
   run_record.py       — run record and the deploy-stage server check
+  bench/              — the simulated bench: devices, faults, truth record, scorer
 protocol/
   probe.md            — Stage 1: hardware enumeration
   identify.md         — Stage 2: capability identification
@@ -212,6 +215,7 @@ tests/                — pytest suite
 join39/               — REST→MCP bridge (powers the demo-site buttons)
 docs/
   philosophy.md       — design principles
+  bench.md            — the simulated bench
   octopus-commands.md — CLI reference
   index.html          — the demo site
   blog/               — technical blog

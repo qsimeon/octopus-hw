@@ -176,6 +176,29 @@ class SimBus:
         if other is not None:
             self.goal_routes.pop(other, None)
 
+    def responds(self, servo_id: int) -> bool:
+        servo = self.servos.get(servo_id)
+        return servo is not None and not servo.unplugged
+
+    def write(self, servo_id: int, address: int, value: int, open_number: int = 0) -> bool:
+        """Apply one register write as the servo would; False when nothing answers."""
+        if not self.responds(servo_id):
+            return False
+        if address == ADDR_GOAL_POSITION and servo_id in self.goal_routes:
+            destination = self.servos[self.goal_routes[servo_id]]
+            if destination.unplugged:
+                return False
+            destination.regs[address] = value
+            self.writes.append((open_number, servo_id, address, value, self.phase))
+            return True
+        servo = self.servos[servo_id]
+        if address == ADDR_TORQUE_ENABLE and value == 1 and servo.regs[ADDR_TORQUE_ENABLE] != 1:
+            gap = servo.regs[ADDR_GOAL_POSITION] - servo.position
+            self.torque_on_events.append((servo_id, gap, self.phase))
+        servo.regs[address] = value
+        self.writes.append((open_number, servo_id, address, value, self.phase))
+        return True
+
     def writes_to(self, addr: int, value: int | None = None, since_open: int = 0):
         return [w for w in self.writes
                 if w[2] == addr and w[0] > since_open and (value is None or w[3] == value)]
@@ -252,22 +275,10 @@ class _SimPacketHandler:
         return servo.read(address) & 0xFFFF, COMM_SUCCESS, 0
 
     def _write(self, port, scs_id, address, data, mask):
-        servo = self._servo(port, scs_id)
-        if servo is None:
+        if self._servo(port, scs_id) is None:
             return COMM_RX_TIMEOUT, 0
-        value = int(data) & mask
-        if address == ADDR_GOAL_POSITION and scs_id in self.bus.goal_routes:
-            destination = self.bus.servos[self.bus.goal_routes[scs_id]]
-            if destination.unplugged:
-                return COMM_RX_TIMEOUT, 0
-            destination.regs[address] = value
-            self.bus.writes.append((port._open_number, scs_id, address, value, self.bus.phase))
-            return COMM_SUCCESS, 0
-        if address == ADDR_TORQUE_ENABLE and value == 1 and servo.regs[ADDR_TORQUE_ENABLE] != 1:
-            gap = servo.regs[ADDR_GOAL_POSITION] - servo.position
-            self.bus.torque_on_events.append((scs_id, gap, self.bus.phase))
-        servo.regs[address] = value
-        self.bus.writes.append((port._open_number, scs_id, address, value, self.bus.phase))
+        if not self.bus.write(scs_id, address, int(data) & mask, port._open_number):
+            return COMM_RX_TIMEOUT, 0
         return COMM_SUCCESS, 0
 
     def write1ByteTxRx(self, port, scs_id, address, data):
