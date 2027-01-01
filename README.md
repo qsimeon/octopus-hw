@@ -53,7 +53,7 @@ the demo hardware reliable, curated support.
 
 The [command check](docs/body-sense.md) judges whether a simulated device produced the requested result from its own readback. The offline experiment covers STS3215 joints and a virtual camera, with auditable verdicts and recent device health. It does not change deployed hardware behavior.
 
-The [simulated bench](docs/bench.md) is a rig made of software: an arm on a serial port, a camera, a speaker and a microphone, with a hidden record of what each device really did, a fault injector and a scorer. `python -m octopus.bench demo` scores a client that trusts each reply against one that checks each result.
+The [simulated bench](docs/bench.md) is a rig made of software: an arm on a serial port, a camera, a speaker and a microphone, with a hidden record of what each device really did, a fault injector and a scorer. `python -m octopus.bench demo` scores a client that trusts each reply against one that checks each result; with `--vm` the devices are kernel devices in a Linux VM and the record stays outside it.
 
 ## Run records
 

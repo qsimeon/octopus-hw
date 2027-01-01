@@ -6,6 +6,10 @@ camera folder ``camera0``, and the speaker and microphone sockets with their
 status files. ``root/hidden`` holds what Octopus must not see: the truth record
 ``truth.jsonl`` and the fault injector's ``control.sock``. Simulated time runs
 with the wall clock, so a client talks to the bench as it would to a real rig.
+
+``Bench(root, vm="octobench")`` puts the same devices inside a Linux virtual
+machine as kernel devices (``vm.py`` and ``guest.py``); ``root/dev`` stays
+empty, and ``root/hidden`` also keeps the bridge's log.
 """
 
 from __future__ import annotations
@@ -33,12 +37,15 @@ ARM_USB_IDENTITY = {"vendor_id": "1a86", "product_id": "55d3", "manufacturer": "
 MAX_SOCKET_PATH = 100  # macOS allows 104 bytes for a Unix socket path
 CONTROL_READ_SECONDS = 1.0
 MAX_CONTROL_BYTES = 4096
+CLOCK_SECONDS = 2.0  # how often a VM bench measures the VM's clock against its own
+BRIDGE_SECONDS = 120.0
 
 
 class Bench:
     def __init__(self, root: Path, *, seed: int = 0, joints=(1, 2, 3, 4, 5, 6),
-                 scenario: dict | None = None, tick: float = 0.01, fps: float = 10.0):
+                 scenario: dict | None = None, tick: float = 0.01, fps: float = 10.0, vm: str | None = None):
         self.root = Path(root)
+        self.vm = vm
         self.dev = self.root / "dev"
         self.hidden = self.root / "hidden"
         for path in (self.dev / "speaker0.sock", self.hidden / "control.sock"):
@@ -63,24 +70,31 @@ class Bench:
         self.hidden.mkdir(parents=True, exist_ok=True)
         self.truth = TruthRecord(self.hidden / "truth.jsonl")
         self.responder = BusResponder(self.bus, on_write=self._record_write)
-        self.arm = SerialEndpoint(self.dev / "ttyACM0", self._respond)
         self.room = Room(self.seed)
-        self.camera = Camera(self.dev / "camera0", self.truth, seed=self.seed)
-        self.speaker = Speaker(self.dev, self.room, self.truth)
-        self.microphone = Microphone(self.dev, self.room, self.truth)
+        if self.vm is None:
+            self.arm = SerialEndpoint(self.dev / "ttyACM0", self._respond)
+            self.camera = Camera(self.dev / "camera0", self.truth, seed=self.seed)
+            self.speaker = Speaker(self.dev, self.room, self.truth)
+            self.microphone = Microphone(self.dev, self.room, self.truth)
+        else:
+            self._connect_vm()
         tty_name = self.arm.plug()
-        (self.dev / "ttyACM0.json").write_text(json.dumps(ARM_USB_IDENTITY, indent=2) + "\n")
+        if self.vm is None:
+            (self.dev / "ttyACM0.json").write_text(json.dumps(ARM_USB_IDENTITY, indent=2) + "\n")
         self.camera.plug()
         self.speaker.start()
         self.microphone.start()
         self.started_at = time.time()
         self.truth.write("bench_up", seed=self.seed, joints=sorted(self.bus.servos), tty=tty_name,
-                         scenario=self.scenario)
+                         scenario=self.scenario, vm=self.vm)
         self._last_positions = self._positions()
         self.truth.write("joints", positions=self._rounded(self._last_positions),
                          torque=self._torque())
         self._stop.clear()
-        for target, name in ((self._run, "bench clock"), (self._serve_control, "bench control")):
+        loops = [(self._run, "bench clock"), (self._serve_control, "bench control")]
+        if self.vm is not None:
+            loops.append((self._watch_vm_clock, "bench VM clock"))
+        for target, name in loops:
             thread = threading.Thread(target=target, name=name, daemon=True)
             thread.start()
             self._threads.append(thread)
@@ -97,6 +111,8 @@ class Bench:
         self.camera.unplug()
         (self.dev / "ttyACM0.json").unlink(missing_ok=True)
         (self.hidden / "control.sock").unlink(missing_ok=True)
+        if self.vm is not None:
+            self._disconnect_vm()
         if self.truth is not None:
             self.truth.write("bench_down", reads={str(k): v for k, v in sorted(self.responder.reads.items())})
             self.truth.close()
@@ -106,6 +122,49 @@ class Bench:
 
     def __exit__(self, *exc):
         self.stop()
+
+    # ---- the VM ----------------------------------------------------------
+
+    def _connect_vm(self) -> None:
+        from octopus.bench import vm
+
+        self.link = vm.Link().start()
+        self.machine = vm.VirtualMachine(self.vm)
+        self.machine.install_bridge()
+        self._bridge_log = (self.hidden / "bridge.log").open("ab")
+        self.bridge = self.machine.start_bridge(self.link.port, self.link.token, self._bridge_log)
+        deadline = time.monotonic() + BRIDGE_SECONDS
+        while not self.link.ready.wait(0.2):
+            if self.bridge.poll() is not None or time.monotonic() > deadline:
+                self.link.close()
+                raise RuntimeError(f"the bridge in VM {self.vm} did not connect; see {self.hidden / 'bridge.log'}")
+        offset, rtt = self.link.clock()
+        self.truth.write("clock", offset=round(offset, 4), rtt=round(rtt, 4))
+        self.arm = vm.LinkedSerial(self.link, self._respond)
+        self.camera = vm.LinkedCamera(self.link, self.truth, seed=self.seed)
+        self.speaker = vm.StreamSpeaker(self.link, self.room, self.truth)
+        self.microphone = vm.StreamMicrophone(self.link, self.room, self.truth)
+
+    def _watch_vm_clock(self) -> None:
+        while not self._stop.wait(CLOCK_SECONDS):
+            try:
+                offset, rtt = self.link.clock()
+            except OSError:
+                continue
+            self.truth.write("clock", offset=round(offset, 4), rtt=round(rtt, 4))
+
+    def _disconnect_vm(self) -> None:
+        try:
+            self.link.request("stop", timeout=5)
+        except OSError:
+            pass
+        try:
+            self.bridge.wait(timeout=15)
+        except Exception:
+            self.bridge.kill()
+            self.bridge.wait()
+        self.link.close()
+        self._bridge_log.close()
 
     # ---- faults ----------------------------------------------------------
 
@@ -259,7 +318,7 @@ class Bench:
         if op == "status":
             with self.lock:
                 return {"ok": True, "active": list(self.active.values()),
-                        "positions": self._rounded(self._positions())}
+                        "positions": self._rounded(self._positions()), "vm": self.vm}
         raise ValueError(f"unknown op {op!r}")
 
 
@@ -279,13 +338,15 @@ class BenchProcess:
     same Python process would starve the bench's clock.
     """
 
-    def __init__(self, root: Path, *, seed: int = 0, scenario: Path | None = None, ready_timeout: float = 15.0):
+    def __init__(self, root: Path, *, seed: int = 0, scenario: Path | None = None, ready_timeout: float | None = None,
+                 vm: str | None = None):
         self.root = Path(root)
+        self.vm = vm
         self.dev = self.root / "dev"
         self.hidden = self.root / "hidden"
         self.seed = seed
         self.scenario = scenario
-        self.ready_timeout = ready_timeout
+        self.ready_timeout = ready_timeout or (BRIDGE_SECONDS + 30 if vm else 15.0)
         self.process = None
 
     def start(self) -> "BenchProcess":
@@ -295,12 +356,14 @@ class BenchProcess:
         command = [sys.executable, "-m", "octopus.bench", "up", str(self.root), "--seed", str(self.seed)]
         if self.scenario is not None:
             command += ["--scenario", str(self.scenario)]
+        if self.vm is not None:
+            command += ["--vm", self.vm]
         self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         deadline = time.monotonic() + self.ready_timeout
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 raise RuntimeError(f"bench exited early:\n{self.process.stdout.read()}")
-            if (self.dev / "ttyACM0").exists() and (self.hidden / "control.sock").exists():
+            if (self.vm or (self.dev / "ttyACM0").exists()) and (self.hidden / "control.sock").exists():
                 try:
                     if send_control(self.root, {"op": "status"}, timeout=1.0).get("ok"):
                         return self

@@ -1,0 +1,43 @@
+# The Linux VM for the simulated bench (docs/bench.md).
+#   limactl create --name=octobench octopus/bench/octobench.yaml && limactl start octobench
+# Ubuntu LTS on Apple's virtualization, with the kernel's fake devices installed and no host folder mounted,
+# so nothing in the VM can read the truth record the bench keeps on the host.
+# The image alone: Lima's ubuntu-lts template also pulls in its default mounts (the Mac home folder, read-only),
+# and a base's mounts are added to this file's, so "mounts: []" here would not remove them.
+base:
+- template:_images/ubuntu-26.04
+vmType: vz
+cpus: 4
+memory: 4GiB
+disk: 20GiB
+mounts: []
+containerd:
+  system: false
+  user: false
+portForwards:
+# The bridge in the VM dials out to the bench; nothing in the VM needs a port on the host.
+- guestPortRange: [1, 65535]
+  ignore: true
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    # USB/IP's virtual controller (in linux-modules) carries the arm's USB gadget; v4l2loopback is built by DKMS.
+    apt-get install -y -qq "linux-headers-$(uname -r)" "linux-tools-$(uname -r)" v4l2loopback-dkms \
+      v4l2loopback-utils alsa-utils v4l-utils usbutils gpiod python3-venv
+    usermod -aG dialout,video,audio "{{.User}}"
+- mode: user
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    test -x ~/.local/bin/uv || curl -LsSf https://astral.sh/uv/install.sh | sh
+probes:
+- mode: readiness
+  description: the bench's kernel modules are installed
+  script: |
+    #!/bin/bash
+    set -eux -o pipefail
+    modinfo usbip-vudc vhci-hcd libcomposite snd-aloop v4l2loopback > /dev/null

@@ -12,6 +12,7 @@ connected, which is the case a status check cannot catch and a microphone can.
 
 from __future__ import annotations
 
+import bisect
 import json
 import math
 import socket
@@ -133,14 +134,17 @@ class Room:
     def __init__(self, seed: int = 0):
         self.seed = seed
         self.lock = threading.Lock()
-        self.sounds: list[tuple[float, np.ndarray]] = []  # (start time, samples as played)
-        self.motion: list[tuple[float, float]] = []  # (time, steps moved in that tick)
+        self.sounds: list[tuple[float, np.ndarray]] = []  # (start time, samples as played), by start time
+        self.motion: list[tuple[float, float]] = []  # (time, steps moved in that tick), in time order
+        self.longest = 0.0  # seconds, of the longest sound kept
 
     def add_sound(self, start: float, samples: np.ndarray) -> None:
         with self.lock:
-            self.sounds.append((start, samples))
+            bisect.insort(self.sounds, (start, samples), key=lambda sound: sound[0])
+            self.longest = max(self.longest, samples.size / RATE)
             cutoff = start - 60
-            self.sounds = [(s, x) for s, x in self.sounds if s + x.size / RATE > cutoff]
+            if self.sounds[0][0] + self.longest <= cutoff:
+                self.sounds = [(s, x) for s, x in self.sounds if s + x.size / RATE > cutoff]
 
     def add_motion(self, at: float, steps: float) -> None:
         if steps <= 0.5:
@@ -151,11 +155,22 @@ class Room:
                 self.motion = self.motion[-10_000:]
 
     def hear(self, start: float, seconds: float) -> np.ndarray:
+        """What the microphone picks up from ``start`` for ``seconds``.
+
+        The VM's microphone asks for 20 ms at a time, fifty times a second, so
+        only the sounds and motion that overlap the window are looked at.
+        """
         count = int(RATE * seconds)
         rng = np.random.default_rng([self.seed, int(start * 1000) % 2**31])
         mix = rng.normal(0, 30, count)
+        end = start + seconds
         with self.lock:
-            sounds, motion = list(self.sounds), list(self.motion)
+            lo = bisect.bisect_left(self.sounds, start - self.longest, key=lambda sound: sound[0])
+            hi = bisect.bisect_right(self.sounds, end, key=lambda sound: sound[0])
+            sounds = self.sounds[lo:hi]
+            lo = bisect.bisect_left(self.motion, start, key=lambda tick: tick[0])
+            hi = bisect.bisect_left(self.motion, end, key=lambda tick: tick[0])
+            motion = self.motion[lo:hi]
         for begin, samples in sounds:
             offset = int(round((begin - start) * RATE))
             lo, hi = max(0, offset), min(count, offset + samples.size)

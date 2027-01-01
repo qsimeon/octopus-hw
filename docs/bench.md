@@ -1,6 +1,6 @@
 # The simulated bench
 
-The simulated bench is a rig made of software: a six-joint arm on a serial port, a camera that films it, a speaker and a microphone in the same room. A client talks to it through device files and sockets, as it would talk to the Pi rig. The bench keeps a record of what each device really did, which the client can't see, and a fault injector can break any device while a run is going. A scorer then compares what the client claimed with what happened.
+The simulated bench is a rig made of software: a six-joint arm on a serial port, a camera that films it, a speaker and a microphone in the same room. A client talks to it through device files and sockets, as it would talk to the Pi rig, or, with the bench's [Linux virtual machine](#in-a-linux-virtual-machine), through the ordinary kernel devices of a Linux system. The bench keeps a record of what each device really did, which the client can't see, and a fault injector can break any device while a run is going. A scorer then compares what the client claimed with what happened.
 
 ```mermaid
 flowchart LR
@@ -45,7 +45,7 @@ Simulated time runs with the wall clock. The bench runs as its own process becau
 | Device | Faults |
 |---|---|
 | Arm, per joint | `torque_off`, `torque_limit_zero`, `blocked`, `unplugged`, `wrong_joint` (two joints' goal wires swapped), `frozen_readback` |
-| Arm, whole adapter | `usb_drop`: the serial port disappears; clearing it plugs a new pseudo-terminal in under the same name |
+| Arm, whole adapter | `usb_drop`: the serial port disappears; clearing it plugs a new pseudo-terminal in under the same name (in the VM, a new USB device that the kernel names afresh) |
 | Camera | `frozen_frame` (same bytes, new frame numbers), `black_frame`, `missing_frame` (no new frames), `pointed_away`, `unplugged` |
 | Speaker | `muted` (status still says connected), `disconnected`, `latency` |
 | Microphone | `dead` |
@@ -84,6 +84,61 @@ The demo runs two clients through the same nine steps. One trusts each command's
 | Camera, no fault | correct | correct |
 | Camera, frozen | false done | can't tell: two frames are identical |
 
+## In a Linux virtual machine
+
+The same bench can put its devices inside a Linux virtual machine on the Mac, as the kernel devices a Pi would show, and keep everything else outside it. A client in the VM finds the arm with `lsusb` and `/dev/serial/by-id`, opens the camera with V4L2 and plays and records sound with ALSA. The simulation, the fault injector and the truth record stay in the bench process on the Mac, and the VM mounts no Mac folder, so nothing in the VM can read the record.
+
+```mermaid
+flowchart LR
+    subgraph vmbox["Linux VM: what Octopus is given"]
+        direction TB
+        K["client<br/>(Octopus)"]
+        D["/dev/ttyACM0 &nbsp; /dev/video0<br/>ALSA card Loopback"]
+        B["bridge (root)<br/>the devices' far ends"]
+        K <--> D <--> B
+    end
+    subgraph mac["the Mac: what Octopus is not given"]
+        direction TB
+        S["the bench process<br/>servos, camera, room"]
+        T["truth.jsonl"]
+        F["fault injector"]
+        S --> T
+        F --> S
+    end
+    B <-- "one TCP connection,<br/>opened with a token" --> S
+```
+
+| Device | What a client in the VM sees | Kernel piece |
+|---|---|---|
+| Arm | `/dev/ttyACM0` and `/dev/serial/by-id/usb-QinHeng_Electronics_USB_Single_Serial_5A7B004821-if00`. `lsusb` lists `1a86:55d3 QinHeng Electronics USB Single Serial`, the CH343 adapter on the SO-101 driver board | a USB gadget with one serial function, bound to USB/IP's virtual device controller and attached to the VM's own virtual host controller, where the usual `cdc_acm` driver takes it |
+| Camera | `/dev/video0` named "USB 2.0 Camera", YUYV at 96 by 72, ten frames a second | `v4l2loopback` |
+| Speaker | ALSA card `Loopback`, device 0, subdevice 0, with its status in `/run/octopus-bench/speaker0.json` | `snd-aloop` |
+| Microphone | ALSA card `Loopback`, device 0, subdevice 1 | `snd-aloop` |
+
+The bridge, a standard-library Python program the bench copies into the VM and runs as root, holds each device's far end: the gadget's `/dev/ttyGS0`, the camera's output side and the sound card's other half. It carries them over one TCP connection to the bench, and proves itself with a token the bench hands it on stdin, so a process in the VM that finds the port can't pose as a device. The bench measures the VM's clock against its own every two seconds and records it, and the scorer moves each claim from the VM onto the bench's clock by the nearest measurement: the VM's clock drifts by a few milliseconds a minute between Lima's corrections. A camera claim from the VM names its frame by the digest of its pixels, which the truth record also keeps. When the bench stops, the bridge removes every device and leaves the VM as it found it.
+
+Set-up, once, with [Lima](https://lima-vm.io):
+
+```bash
+brew install lima
+limactl create --name=octobench octopus/bench/octobench.yaml   # Ubuntu 26.04, no Mac folder mounted
+limactl start octobench                                        # installs v4l2loopback, ALSA and USB/IP tools
+```
+
+Then:
+
+```bash
+uv run --locked python -m octopus.bench demo --vm octobench           # both clients run in the VM
+uv run --locked python -m octopus.bench up /tmp/rig --vm octobench    # inject, clear, status and score as above
+OCTOPUS_BENCH_VM=octobench uv run --locked pytest tests/test_bench_vm.py
+```
+
+The demo in the VM gives the grades of the table above, step for step. What the VM adds is behaviour a pseudo-terminal can't show. When the arm's USB adapter drops while a program still holds its port open, the adapter comes back as `/dev/ttyACM1`: the old handle fails with an input/output error and the kernel won't reuse the name until it is closed. Only the `/dev/serial/by-id` name stays the same. A tool that remembers `/dev/ttyACM0` loses the arm after a replug, which is the case Octopus's `reprobe` step exists for and which this bench can now produce on demand.
+
 ## Limits
 
-This first version runs in user space on macOS or Linux. The serial port is a real pseudo-terminal, but the camera and audio devices are a frame file and sockets, not V4L2 or ALSA devices, and the USB identity is a file rather than something `lsusb` reports. The next version moves the same devices into a Linux virtual machine with the kernel's fake devices, so discovery sees ordinary device nodes, and runs the bench outside it so the truth record is out of reach rather than only out of sight. The simulated devices behave as they were written to behave: passing the bench says nothing about a device nobody has modelled, which is what the real rig is for.
+The user-space bench runs on macOS or Linux. Its serial port is a real pseudo-terminal, but its camera and sound devices are a frame file and sockets, and its USB identity is a file.
+
+The VM bench shows ordinary device nodes, but it doesn't hide what they are. `lsmod` lists `usbip_vudc`, `vhci_hcd`, `v4l2loopback` and `snd_aloop`, the sound card is named `Loopback`, and the arm sits on a virtual host controller. A client that digs will find the fakes, so the bench tests whether a client checks its work, not whether it can tell a real rig from a simulated one. The speaker's status is a file standing in for a Bluetooth stack, and a disconnected speaker keeps its ALSA device, where a real Bluetooth speaker would vanish. Lima's networking lets the VM reach services on the Mac's loopback address, which is how the bridge reaches the bench. Before an agent that acts on its own runs in the VM, that access should be narrowed to the bench's port.
+
+Either way, the simulated devices behave as they were written to behave: passing the bench says nothing about a device nobody has modelled, which is what the real rig is for.

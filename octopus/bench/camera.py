@@ -117,9 +117,12 @@ class Camera:
             content = "scene" if show_arm else "away"
             self._last_bytes = data
         pixels = np.frombuffer(data, dtype=np.uint8).reshape(HEIGHT, WIDTH)
-        temporary = self.folder / "frame.pgm.new"
-        temporary.write_bytes(encode_pgm(pixels, self.seq, timestamp))
-        os.replace(temporary, self.folder / "frame.pgm")
+        self._emit(pixels, self.seq, timestamp)
         self.truth.write("frame", seq=self.seq, content=content, captured=round(timestamp, 4),
                          digest=hashlib.sha256(data).hexdigest()[:16],
                          pose={str(k): round(v, 1) for k, v in sorted(positions.items())})
+
+    def _emit(self, pixels: np.ndarray, seq: int, timestamp: float) -> None:
+        temporary = self.folder / "frame.pgm.new"
+        temporary.write_bytes(encode_pgm(pixels, seq, timestamp))
+        os.replace(temporary, self.folder / "frame.pgm")

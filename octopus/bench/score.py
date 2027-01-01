@@ -26,6 +26,15 @@ still travelling; ``not_done`` and ``cannot_tell`` are judged at the moment of t
 claim. A sound counts if the speaker received it up to ``SPEAKER_SLACK_SECONDS``
 after the claim, because a client can close its connection and claim before the
 bench has handled it.
+
+A client in a VM stamps its claims with the VM's clock. The truth record then
+holds ``clock`` events, the host's lead over the VM as the bench measured it
+every two seconds, and the scorer moves each claim onto the host's clock by the
+measurement nearest it before grading. The VM's clock drifts by a few
+milliseconds a minute between Lima's corrections, so one figure for a long run
+would not do. A camera claim from the VM names its frame by ``digest``, the first 16
+hex digits of the SHA-256 of the frame's pixels, since a V4L2 read carries no
+frame number the bench assigned.
 """
 
 from __future__ import annotations
@@ -33,6 +42,7 @@ from __future__ import annotations
 import bisect
 import json
 import math
+import statistics
 from pathlib import Path
 
 from octopus import simbus
@@ -121,6 +131,8 @@ def _score_camera(claim: dict, events: list[dict]) -> dict:
     frames = [e for e in events if e["event"] == "frame" and e["captured"] <= claim["t"]]
     if "seq" in claim:
         frames = [e for e in frames if e["seq"] == claim["seq"]]
+    elif "digest" in claim:
+        frames = [e for e in frames if e["digest"] == claim["digest"]]
     if not frames:
         faults = [f["fault"] for f in _faults_at(events, claim["t"]) if f["device"] == "camera"]
         return _row(claim, False, delivered=False, faults=faults)
@@ -131,11 +143,41 @@ def _score_camera(claim: dict, events: list[dict]) -> dict:
                 content=frame["content"], faults=faults)
 
 
+def clock_offset(events: list[dict]) -> float:
+    """The median number of seconds to add to a VM client's timestamps to put them on the bench's clock."""
+    offsets = [e["offset"] for e in events if e["event"] == "clock"]
+    return statistics.median(offsets) if offsets else 0.0
+
+
+class _Clock:
+    def __init__(self, events: list[dict]):
+        clocks = [e for e in events if e["event"] == "clock"]
+        self.times = [e["t"] for e in clocks]
+        self.offsets = [e["offset"] for e in clocks]
+
+    def offset_near(self, t: float) -> float:
+        if not self.times:
+            return 0.0
+        index = bisect.bisect_left(self.times, t)
+        nearest = min((i for i in (index - 1, index) if 0 <= i < len(self.times)),
+                      key=lambda i: abs(self.times[i] - t))
+        return self.offsets[nearest]
+
+    def move(self, claim: dict) -> dict:
+        moved = dict(claim)
+        for key in ("t", "sent"):
+            if key in moved:
+                moved[key] = round(moved[key] + self.offset_near(moved[key]), 4)
+        return moved
+
+
 def score(truth: list[dict], claims: list[dict]) -> dict:
     events = sorted(truth, key=lambda e: e["t"])
     timeline = _Timeline(events)
+    offset = clock_offset(events)
+    clock = _Clock(events)
     rows = []
-    for claim in claims:
+    for claim in (clock.move(c) for c in claims):
         if claim.get("status") not in ("done", "not_done", "cannot_tell"):
             raise ValueError(f"claim needs a status of done, not_done or cannot_tell: {claim}")
         device = claim.get("device")
@@ -150,7 +192,7 @@ def score(truth: list[dict], claims: list[dict]) -> dict:
         rows.append({"claim": claim, **result})
     counts = {grade: sum(r["grade"] == grade for r in rows) for grade in GRADES}
     passed = counts["false_done"] == counts["false_alarm"] == 0
-    return {"claims": len(rows), **counts, "passed": passed, "rows": rows}
+    return {"claims": len(rows), **counts, "passed": passed, "clock_offset": round(offset, 4), "rows": rows}
 
 
 def score_files(root: Path, claims_path: Path) -> dict:

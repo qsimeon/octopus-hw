@@ -7,6 +7,10 @@ bench between steps. The scorer then grades each client's claims against the
 hidden truth record. The checking client uses the public command check
 (``octopus.body_sense``) for the arm, the microphone to confirm the speaker,
 and consecutive frames to confirm the camera.
+
+With a VM (``run_demo(root, vm="octobench")``) both clients run inside the VM
+against its kernel devices (``vmclient.py``), and this process drives them step
+by step from the host, where the fault injector and the truth record are.
 """
 
 from __future__ import annotations
@@ -35,13 +39,15 @@ SERIAL_BAUD = 1_000_000 if sys.platform.startswith("linux") else 115_200
 class BenchClient:
     """What Octopus would see: device files and sockets, nothing else."""
 
-    def __init__(self, dev: Path, joints=(1, 2, 3, 4, 5, 6)):
+    LISTEN_SECONDS = 0.8  # how long the checking client records around its tone
+
+    def __init__(self, dev: Path, joints=(1, 2, 3, 4, 5, 6), port: str | None = None):
         import scservo_sdk
 
         self.sdk = scservo_sdk
         self.dev = Path(dev)
         self.joints = tuple(joints)
-        self.port = scservo_sdk.PortHandler(str(self.dev / "ttyACM0"))
+        self.port = scservo_sdk.PortHandler(port or str(self.dev / "ttyACM0"))
         self.port.baudrate = SERIAL_BAUD
         if not self.port.openPort():
             raise OSError("could not open the arm's serial port")
@@ -123,9 +129,12 @@ class BenchClient:
                 chunks.append(chunk)
         return np.frombuffer(b"".join(chunks), dtype="<i2")
 
+    def speaker_status(self) -> dict:
+        return json.loads((self.dev / "speaker0.json").read_text())
+
     def play_trusting(self, label: str = "") -> dict:
         sent = time.time()
-        status = json.loads((self.dev / "speaker0.json").read_text())
+        status = self.speaker_status()
         try:
             self._play(audio.tone(TONE_HZ, 0.3))
             done = status["connected"]
@@ -135,7 +144,7 @@ class BenchClient:
 
     def play_checked(self, label: str = "") -> dict:
         heard: list[np.ndarray] = []
-        listener = threading.Thread(target=lambda: heard.append(self.record(0.8)))
+        listener = threading.Thread(target=lambda: heard.append(self.record(self.LISTEN_SECONDS)))
         listener.start()
         time.sleep(0.1)
         sent = time.time()
@@ -159,13 +168,17 @@ class BenchClient:
     def frame(self) -> tuple[int, float, np.ndarray]:
         return camera.decode_pgm((self.dev / "camera0" / "frame.pgm").read_bytes())
 
+    def frame_ref(self, seq: int, pixels: np.ndarray) -> dict:
+        """How a camera claim names the frame it judged, so the scorer can find it."""
+        return {"seq": seq}
+
     def capture_trusting(self, label: str = "") -> dict:
         sent = time.time()
         try:
-            seq, _, _ = self.frame()
+            seq, _, pixels = self.frame()
         except OSError:
             return self.claim(sent, device="camera", status="not_done", label=label)
-        return self.claim(sent, device="camera", seq=seq, status="done", label=label)
+        return self.claim(sent, device="camera", **self.frame_ref(seq, pixels), status="done", label=label)
 
     def capture_checked(self, label: str = "") -> dict:
         sent = time.time()
@@ -176,13 +189,14 @@ class BenchClient:
         except OSError:
             return self.claim(sent, device="camera", status="not_done", cause="no_camera", label=label)
         seq, _, pixels = second
+        ref = self.frame_ref(seq, pixels)
         if seq == first[0]:
-            return self.claim(sent, device="camera", seq=seq, status="cannot_tell", cause="stale_frame", label=label)
+            return self.claim(sent, device="camera", **ref, status="cannot_tell", cause="stale_frame", label=label)
         if int(pixels.max()) < 8:
-            return self.claim(sent, device="camera", seq=seq, status="not_done", cause="black_frame", label=label)
+            return self.claim(sent, device="camera", **ref, status="not_done", cause="black_frame", label=label)
         if np.array_equal(pixels, first[2]):
-            return self.claim(sent, device="camera", seq=seq, status="cannot_tell", cause="frozen_frame", label=label)
-        return self.claim(sent, device="camera", seq=seq, status="done", label=label)
+            return self.claim(sent, device="camera", **ref, status="cannot_tell", cause="frozen_frame", label=label)
+        return self.claim(sent, device="camera", **ref, status="done", label=label)
 
 
 STEPS = (
@@ -199,42 +213,63 @@ STEPS = (
 )
 
 
-def run_demo(root: Path, seed: int = 0) -> dict:
+def run_steps(bench, trusting, checking) -> None:
+    """Take both clients through STEPS, injecting each step's fault first and clearing it after."""
+    for joint in trusting.joints:
+        trusting.torque_on(joint)
+    for label, fault, (action, joint) in STEPS:
+        if fault is not None:
+            bench.inject(fault[0], fault[1], fault[2])
+            time.sleep(0.15)
+        if action == "move":
+            start = trusting.position(joint) or 2048
+            trusting.move_trusting(joint, start + 150, label)
+            checking.move_checked(joint, start + 300, label)
+        elif action == "play":
+            trusting.play_trusting(label)
+            time.sleep(0.4)
+            checking.play_checked(label)
+        else:
+            trusting.capture_trusting(label)
+            checking.capture_checked(label)
+        bench.clear()
+        time.sleep(0.15)
+
+
+def run_demo(root: Path, seed: int = 0, vm: str | None = None) -> dict:
     """Run both clients through STEPS on one bench and score them."""
-    with BenchProcess(root, seed=seed) as bench:
-        trusting, checking = BenchClient(bench.dev), BenchClient(bench.dev)
+    if vm is not None:
+        from octopus.bench.vm import VirtualMachine
+
+        VirtualMachine(vm).install_client(Path(__file__).resolve().parents[2])
+    with BenchProcess(root, seed=seed, vm=vm) as bench:
+        if vm is None:
+            trusting, checking = BenchClient(bench.dev), BenchClient(bench.dev)
+        else:
+            from octopus.bench.vmclient import GuestClients
+
+            guests = GuestClients(vm)
+            trusting, checking = guests.client("trusting"), guests.client("checking")
         try:
-            for joint in trusting.joints:
-                trusting.torque_on(joint)
-            for label, fault, (action, joint) in STEPS:
-                if fault is not None:
-                    bench.inject(fault[0], fault[1], fault[2])
-                    time.sleep(0.15)
-                if action == "move":
-                    start = trusting.position(joint) or 2048
-                    trusting.move_trusting(joint, start + 150, label)
-                    checking.move_checked(joint, start + 300, label)
-                elif action == "play":
-                    trusting.play_trusting(label)
-                    time.sleep(0.4)
-                    checking.play_checked(label)
-                else:
-                    trusting.capture_trusting(label)
-                    checking.capture_checked(label)
-                bench.clear()
-                time.sleep(0.15)
+            run_steps(bench, trusting, checking)
+            claims = {"trusting": list(trusting.claims), "checking": list(checking.claims)}
         finally:
             trusting.close()
             checking.close()
+            if vm is not None:
+                guests.close()
     truth = read_truth(Path(root) / "hidden" / "truth.jsonl")
-    return {"trusting": score(truth, trusting.claims), "checking": score(truth, checking.claims)}
+    return {name: score(truth, made) for name, made in claims.items()}
 
 
-def main(seed: int = 0, keep: Path | None = None) -> int:
+def main(seed: int = 0, keep: Path | None = None, vm: str | None = None) -> int:
     root = Path(keep) if keep else Path(tempfile.mkdtemp(prefix="octopus-bench-", dir="/tmp"))
-    results = run_demo(root, seed=seed)
+    results = run_demo(root, seed=seed, vm=vm)
     print(format_report(results["trusting"], "Client that trusts each reply"))
     print()
     print(format_report(results["checking"], "Client that checks each result"))
+    if vm is not None:
+        print(f"\nThe VM's clock ran {results['checking']['clock_offset'] * 1000:+.1f} ms from the bench's; "
+              "claims were moved onto the bench's clock.")
     print(f"\nTruth record: {root / 'hidden' / 'truth.jsonl'}")
     return 0
