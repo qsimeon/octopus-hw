@@ -20,7 +20,8 @@ the kernel sees as a cable pulled.
 The bridge runs as root, keeps no record of its own and sends everything it
 sees to the host. A client runs as the VM's ``octopus`` user, which has no
 sudo, and the arm's far end is root's alone, so a client can use the devices
-but can't answer for them. The bridge uses only the standard library, so it
+but can't answer for them. The VM's firewall keeps the Mac's own services out
+of reach; the bridge opens the bench's port, for root only, while it runs. The bridge uses only the standard library, so it
 runs on the VM's system Python, and the host imports its framing and V4L2
 helpers.
 
@@ -31,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import ipaddress
 import json
 import os
 import queue
@@ -226,9 +228,41 @@ def make_private(fd: int) -> None:
         raise OSError("the arm's far end is open to other users")
 
 
+MAC_ADDRESSES_FILE = Path("/etc/octobench-mac-addresses.nft")  # read by /etc/nftables.conf at boot
+
+
+def open_bench_port(port: int, mac_addresses: list[str]) -> None:
+    """Let root in the VM reach the bench's port on the Mac, and close the Mac's own addresses: see octobench.yaml.
+
+    One nft transaction, so no moment passes with the Mac's addresses open. They stay closed after the bench
+    stops, and from early in the next boot, until the Mac next says where it is.
+    """
+    closed = [str(ipaddress.IPv4Address(address)) for address in mac_addresses]
+    if not closed:
+        raise OSError("the bench gave no addresses for the Mac, so the firewall can't close them")
+    elements = "{ " + ", ".join(closed) + " }"
+    script = (f"flush set inet octobench bench_ports\n"  # ports a killed bridge left open
+              f"flush set inet octobench mac_addresses\n"
+              f"add element inet octobench mac_addresses {elements}\n"
+              f"add element inet octobench bench_ports {{ {port} }}\n")
+    result = subprocess.run(["nft", "-f", "-"], input=script, capture_output=True, text=True)
+    if result.returncode:
+        raise OSError("this VM has no bench firewall, so it could reach every service on the Mac; "
+                      f"make it from octobench.yaml ({result.stderr.strip()})")
+    temporary = MAC_ADDRESSES_FILE.with_suffix(".new")
+    temporary.write_text(f"add element inet octobench mac_addresses {elements}\n")
+    os.replace(temporary, MAC_ADDRESSES_FILE)
+
+
+def close_bench_port(port: int) -> None:
+    subprocess.run(["nft", "delete", "element", "inet", "octobench", "bench_ports", f"{{ {port} }}"],
+                   capture_output=True)
+
+
 class Bridge:
-    def __init__(self, host: str, port: int, token: str):
+    def __init__(self, host: str, port: int, token: str, mac_addresses: list[str] = ()):
         self.host, self.port, self.token = host, port, token
+        self.mac_addresses = list(mac_addresses)
         self.sock: socket.socket | None = None
         self.send_lock = threading.Lock()
         self.stop = threading.Event()
@@ -421,6 +455,7 @@ class Bridge:
             self.load_modules()
             self.make_gadget()
             self.start_audio()
+            open_bench_port(self.port, self.mac_addresses)
             self.sock = socket.create_connection((self.host, self.port), timeout=10)
             self.sock.settimeout(None)
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -478,12 +513,14 @@ class Bridge:
             print(f"could not remove the USB gadget: {error}", file=sys.stderr)
         if self.sock is not None:
             self.sock.close()
+        close_bench_port(self.port)
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="The bench's bridge inside the VM. Reads its token from stdin.")
     parser.add_argument("--host", default="host.lima.internal")
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--mac-address", action="append", default=[], help="an address of the Mac to keep closed")
     args = parser.parse_args(argv)
     token = sys.stdin.readline().strip()
     if not token:
@@ -495,7 +532,7 @@ def main(argv=None) -> int:
 
     for signum in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, leave)
-    Bridge(args.host, args.port, token).run()
+    Bridge(args.host, args.port, token, args.mac_address).run()
     return 0
 
 

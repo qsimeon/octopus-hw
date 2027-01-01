@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import secrets
 import socket
 import struct
@@ -39,6 +40,13 @@ GUEST_BRIDGE = "/opt/octopus-bench/guest.py"
 CLIENT_USER = "octopus"  # made by octobench.yaml: the device groups, no sudo
 CLIENT_FILES = ("pyproject.toml", "uv.lock", "octopus.toml", "README.md")  # with the tracked octopus/ package
 HELLO_SECONDS = 5.0
+
+
+def mac_addresses() -> list[str]:
+    """The Mac's own IPv4 addresses, for the VM's firewall to close; loopback is closed by address already."""
+    listed = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=10, check=True).stdout
+    found = sorted({a for a in re.findall(r"\binet (\d+\.\d+\.\d+\.\d+)", listed) if not a.startswith("127.")})
+    return found or ["127.0.0.1"]  # a Mac with no network still gives the firewall one address, so it loads
 
 
 class Link:
@@ -473,7 +481,8 @@ class VirtualMachine:
             self.run("rm", "-f", staged, check=False)
 
     def start_bridge(self, port: int, token: str, log) -> subprocess.Popen:
-        process = self.popen("python3", GUEST_BRIDGE, "--host", "host.lima.internal", "--port", str(port),
+        closed = [flag for address in mac_addresses() for flag in ("--mac-address", address)]
+        process = self.popen("python3", GUEST_BRIDGE, "--host", "host.lima.internal", "--port", str(port), *closed,
                              root=True, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
         process.stdin.write((token + "\n").encode())
         process.stdin.close()

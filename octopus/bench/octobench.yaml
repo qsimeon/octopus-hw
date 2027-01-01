@@ -39,11 +39,46 @@ provision:
     # The arm's far end, the gadget's serial port, belongs to the bridge alone.
     echo 'KERNEL=="ttyGS[0-9]*", OWNER="root", GROUP="root", MODE="0600"' > /etc/udev/rules.d/70-octopus-bench.rules
     udevadm control --reload
+    # The Mac's own services are out of reach. Lima maps 192.168.5.2 to the Mac's loopback, so without this the VM
+    # could open any port there. What stays open: DNS and DHCP from Lima, the bench's port for root (the bridge adds
+    # it while it runs) and the internet over IPv4. The Mac's network addresses (the bridge adds them), the private
+    # address ranges and IPv6 are closed. nftables.service loads the file at every boot before the network comes up,
+    # so nothing connects ahead of it; this script loads it again.
+    cat > /etc/nftables.conf <<'NFT'
+    #!/usr/sbin/nft -f
+    table inet octobench
+    delete table inet octobench
+    table inet octobench {
+      set bench_ports {
+        type inet_service
+      }
+      set mac_addresses {
+        type ipv4_addr
+      }
+      chain output {
+        type filter hook output priority filter; policy accept;
+        meta l4proto { tcp, udp } ip daddr @mac_addresses counter drop
+        ct state established,related accept
+        oifname "lo" accept
+        ip daddr 192.168.5.2 meta l4proto { tcp, udp } th dport 53 accept
+        ip daddr 192.168.5.2 udp dport 67 accept
+        ip daddr 192.168.5.2 tcp dport @bench_ports meta skuid 0 accept
+        meta l4proto { tcp, udp } ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } counter drop
+        meta l4proto { tcp, udp } ip6 daddr != ff00::/8 counter drop
+      }
+    }
+    # The Mac's addresses the bridge last saw, so they are closed from the start of the next boot too.
+    include "/etc/octobench-mac-addresses*.nft"
+    NFT
+    systemctl enable --quiet nftables.service
+    nft -f /etc/nftables.conf
 probes:
 - mode: readiness
-  description: the bench's kernel modules are installed and its client user exists
+  description: the bench's kernel modules, client user and firewall are in place
   script: |
     #!/bin/bash
     set -eux -o pipefail
     modinfo usbip-vudc vhci-hcd libcomposite snd-aloop v4l2loopback > /dev/null
     id -u octopus > /dev/null && test -x /usr/local/bin/uv
+    sudo -n nft list set inet octobench bench_ports > /dev/null  # probes run as Lima's user
+    systemctl is-enabled --quiet nftables.service

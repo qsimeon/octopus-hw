@@ -355,11 +355,35 @@ def test_the_bridge_cleans_up_when_its_setup_fails(monkeypatch):
     done = []
     for step in ("load_modules", "make_gadget", "start_audio"):
         monkeypatch.setattr(bridge, step, lambda: None)
+    monkeypatch.setattr(guest, "open_bench_port", lambda port, addresses: None)
+    monkeypatch.setattr(guest, "close_bench_port", lambda port: None)
     monkeypatch.setattr(guest.socket, "create_connection", lambda *a, **k: (_ for _ in ()).throw(ConnectionRefusedError()))
     monkeypatch.setattr(bridge, "close", lambda: done.append(True))
     with pytest.raises(ConnectionRefusedError):
         bridge.run()
     assert done == [True]
+
+
+def test_the_bridge_refuses_a_vm_without_the_bench_firewall_or_the_macs_addresses(monkeypatch, tmp_path):
+    scripts = []
+
+    def nft(command, input, **kwargs):
+        scripts.append(input)
+        return subprocess.CompletedProcess(command, 1, "", "No such file or directory")
+
+    monkeypatch.setattr(guest.subprocess, "run", nft)
+    monkeypatch.setattr(guest, "MAC_ADDRESSES_FILE", tmp_path / "mac.nft")
+    with pytest.raises(OSError, match="no bench firewall"):
+        guest.open_bench_port(50000, ["192.168.1.20"])
+    assert scripts[0].splitlines() == ["flush set inet octobench bench_ports", "flush set inet octobench mac_addresses",
+                                       "add element inet octobench mac_addresses { 192.168.1.20 }",
+                                       "add element inet octobench bench_ports { 50000 }"]  # one transaction
+    assert not (tmp_path / "mac.nft").exists()
+    with pytest.raises(OSError, match="no addresses"):
+        guest.open_bench_port(50000, [])
+    with pytest.raises(ValueError):
+        guest.open_bench_port(50000, ["192.168.1.20 }; flush ruleset"])
+    assert len(scripts) == 1
 
 
 def test_a_failed_vm_start_closes_the_link_and_the_truth_record(monkeypatch, vm_root):
@@ -425,6 +449,63 @@ def test_in_the_vm_the_demo_grades_as_the_first_version_did(vm_root):
         "arm, torque off", "arm, joint blocked", "arm, wires swapped", "speaker, muted", "camera, frozen"]
     assert checking["passed"] and checking["false_done"] == 0 and checking["abstained"] == 2
     assert abs(checking["clock_offset"]) < 0.5
+
+
+KNOCK = """
+import socket, sys
+host, ports = sys.argv[1], map(int, sys.argv[2:])
+for port in ports:
+    s = socket.socket()
+    s.settimeout(2)
+    try:
+        s.connect((host, port))
+        print(port, "reached")
+    except socket.timeout:
+        print(port, "timed out")
+    except OSError as error:
+        print(port, "errno", error.errno)
+    finally:
+        s.close()
+"""
+
+
+def _dropped(machine) -> int:
+    """How many packets the VM's firewall has dropped so far."""
+    chain = json.loads(machine.run("nft", "-j", "list", "chain", "inet", "octobench", "output", root=True).stdout)
+    return sum(part["counter"]["packets"] for item in chain["nftables"] if "rule" in item
+               for part in item["rule"]["expr"] if "counter" in part)
+
+
+@needs_vm
+def test_in_the_vm_only_the_bridge_reaches_the_mac_and_only_on_the_bench_port(vm_root):
+    from octopus.bench.bench import BenchProcess
+
+    machine = vm.VirtualMachine(VM)
+    service = socket.create_server(("127.0.0.1", 0))  # stands in for the other services on the Mac's loopback
+    service.settimeout(0)
+    other = service.getsockname()[1]
+    lan = (vm.mac_addresses() or ["10.0.0.1"])[0]
+    try:
+        with BenchProcess(vm_root / "bench", vm=VM):  # it started, so the bridge reached the bench's port
+            listed = machine.run("nft", "-j", "list", "set", "inet", "octobench", "bench_ports", root=True).stdout
+            (bench_port,) = json.loads(listed)["nftables"][1]["set"]["elem"]
+            closed = machine.run("nft", "-j", "list", "set", "inet", "octobench", "mac_addresses", root=True).stdout
+            before = _dropped(machine)
+            as_client = machine.run("python3", "-c", KNOCK, "host.lima.internal", str(other), str(bench_port),
+                                    client=True).stdout
+            as_root = machine.run("python3", "-c", KNOCK, "host.lima.internal", str(other), root=True).stdout
+            to_lan = machine.run("python3", "-c", KNOCK, lan, "5000", client=True).stdout
+            dropped = _dropped(machine) - before
+        assert as_client.split("\n")[:2] == [f"{other} timed out", f"{bench_port} timed out"]
+        assert as_root.strip() == f"{other} timed out" and to_lan.strip() == "5000 timed out"
+        assert dropped >= 4  # each timed out because the firewall dropped it, not for want of a listener
+        with pytest.raises(BlockingIOError):
+            service.accept()  # nothing from the VM got through
+        assert sorted(json.loads(closed)["nftables"][1]["set"].get("elem", [])) == vm.mac_addresses()
+    finally:
+        service.close()
+    left = machine.run("nft", "-j", "list", "set", "inet", "octobench", "bench_ports", root=True).stdout
+    assert "elem" not in json.loads(left)["nftables"][1]["set"]  # the bench's port closes with the bench
 
 
 HOLD_THE_ARM = """
