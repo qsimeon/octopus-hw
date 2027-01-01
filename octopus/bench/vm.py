@@ -134,16 +134,26 @@ class Link:
         finally:
             connection.close()
 
-    def send(self, channel: bytes, payload: bytes) -> bool:
-        """Send one frame to the VM; False if there is no VM or it has stopped reading."""
+    def send(self, channel: bytes, payload: bytes, wait: float | None = None) -> bool:
+        """Send one frame to the VM; False if there is no VM or it has stopped reading.
+
+        A frame must be on its way within ``SEND_SECONDS``; ``wait`` can ask
+        for less time for the turn to send.
+        """
         connection = self._sock
         if connection is None:
             return False
-        if not self._send_lock.acquire(timeout=self.SEND_SECONDS):
-            self._drop(connection)
+        if not self._send_lock.acquire(timeout=min(self.SEND_SECONDS, self.SEND_SECONDS if wait is None else wait)):
+            if wait is None:
+                self._drop(connection)  # a send has held the connection for the whole time
             return False
         try:
-            connection.sendall(guest.HEADER.pack(channel, len(payload)) + payload)
+            data = memoryview(guest.HEADER.pack(channel, len(payload)) + payload)
+            deadline = time.monotonic() + self.SEND_SECONDS
+            while data:  # each send waits at most SEND_SECONDS (SO_SNDTIMEO); the frame as a whole, about as long
+                if time.monotonic() > deadline:
+                    raise TimeoutError("the VM stopped reading")
+                data = data[connection.send(data):]
             return True
         except OSError:
             self._drop(connection)
@@ -163,8 +173,9 @@ class Link:
         with self._replied:
             self._next_id += 1
             ident = self._next_id
-        if not self.send(guest.CONTROL, json.dumps({"op": op, "id": ident, **fields}).encode()):
-            raise OSError(f"the VM is not connected, so it could not do {op!r}")
+        if not self.send(guest.CONTROL, json.dumps({"op": op, "id": ident, **fields}).encode(),
+                         wait=max(0.0, deadline - time.monotonic())):
+            raise OSError(f"the VM is not connected or not reading, so it could not do {op!r}")
         with self._replied:
             while ident not in self._pending:
                 left = deadline - time.monotonic()

@@ -105,7 +105,7 @@ def test_a_request_gives_up_in_time_when_the_vm_stops_reading(link):
     begun = time.monotonic()
     with pytest.raises(OSError):
         link.request("ping", timeout=0.5)
-    assert time.monotonic() - begun < link.SEND_SECONDS + 0.5
+    assert time.monotonic() - begun < 0.8
     link._send_lock.release()
     sock.close()
 
@@ -311,6 +311,25 @@ def test_the_bridge_detaches_only_the_arm_and_stops_only_its_own_daemon(monkeypa
         stranger.wait()
 
 
+def test_the_bridge_detaches_the_ports_it_attached_and_no_others(monkeypatch):
+    unrelated_arm = USBIP_PORTS.replace("Logitech, Inc. : Unifying Receiver (046d:c52b)", "QinHeng Electronics (1a86:55d3)")
+    attached = unrelated_arm.replace("Imported USB devices\n====================\n", "Imported USB devices\n"
+                                     "====================\nPort 03: <Port in Use> at High Speed(480Mbps)\n"
+                                     "       QinHeng Electronics : unknown product (1a86:55d3)\n")
+    calls = []
+    monkeypatch.setattr(guest, "_ports", lambda: attached if ("usbip", "attach") in [c[:2] for c in calls]
+                        else unrelated_arm)
+    monkeypatch.setattr(guest, "_run", lambda *command: calls.append(command))
+    monkeypatch.setattr(guest, "find_arm_tty", lambda: None)
+    monkeypatch.setattr(guest, "wait_for_arm", lambda: "ttyACM2")
+    bridge = guest.Bridge("127.0.0.1", 9, "token")
+    assert bridge.plug_usb(True) == {"tty": "ttyACM2"}
+    assert bridge.attached == [3]  # not ports 00 and 01, another copy of the same adapter already imported
+    bridge.plug_usb(False)
+    bridge.plug_usb(False)  # a second unplug, as cleanup makes, finds nothing of its own to detach
+    assert [c for c in calls if c[1] == "detach"] == [("usbip", "detach", "-p", "3")]
+
+
 def test_a_helper_with_a_full_pipe_still_stops():
     helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.PIPE)
     writer = threading.Thread(target=lambda: _fill(helper.stdin), daemon=True)
@@ -408,11 +427,46 @@ def test_in_the_vm_the_demo_grades_as_the_first_version_did(vm_root):
     assert abs(checking["clock_offset"]) < 0.5
 
 
+HOLD_THE_ARM = """
+import os, sys
+fd = os.open("/dev/ttyACM0", os.O_RDWR | os.O_NOCTTY)
+print("held", flush=True)
+sys.stdin.readline()
+try:
+    os.write(fd, b"\\xff")
+    print("old handle works")
+except OSError as error:
+    print("old handle errno", error.errno)
+print("by-id", os.path.realpath("/dev/serial/by-id/usb-QinHeng_Electronics_USB_Single_Serial_5A7B004821-if00"))
+"""
+
+
+@needs_vm
+def test_in_the_vm_an_arm_replugged_while_held_comes_back_under_a_new_name(vm_root):
+    from octopus.bench.bench import BenchProcess
+
+    machine = vm.VirtualMachine(VM)
+    with BenchProcess(vm_root / "bench", vm=VM) as bench:
+        holder = machine.popen("python3", "-c", HOLD_THE_ARM, client=True, stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, text=True)
+        assert holder.stdout.readline().strip() == "held"
+        bench.inject("arm", "usb_drop")
+        time.sleep(0.5)
+        bench.clear()
+        out, _ = holder.communicate("\n", timeout=30)
+    assert "old handle errno 5" in out and "by-id /dev/ttyACM1" in out  # EIO, and only the by-id name follows
+    replugged = [json.loads(line) for line in (vm_root / "bench" / "hidden" / "truth.jsonl").read_text().splitlines()]
+    assert [e["tty"] for e in replugged if e["event"] == "arm_replugged"] == ["ttyACM1"]
+    left = machine.run("bash", "-c", "ls /dev/ttyACM* 2>/dev/null; usbip port | grep -c 1a86:55d3", check=False)
+    assert left.stdout.split() == ["0"]  # after the bench, no arm and no attached port
+
+
 @needs_vm
 def test_in_the_vm_the_devices_look_like_hardware_and_the_truth_stays_out(vm_root):
     from octopus.bench.bench import BenchProcess
 
     machine = vm.VirtualMachine(VM)
+    machine.install_client(Path(__file__).resolve().parents[1])
     with BenchProcess(vm_root / "bench", vm=VM):
         seen = machine.run("bash", "-c", "lsusb -d 1a86:55d3; cat /sys/class/video4linux/video0/name; "
                            "arecord -l; ls /dev/ttyACM0 /dev/video0", client=True).stdout
@@ -424,6 +478,16 @@ def test_in_the_vm_the_devices_look_like_hardware_and_the_truth_stays_out(vm_roo
                              client=True, check=False).stdout
         assert barred.startswith(vm.CLIENT_USER) and "ROOT" not in barred
         assert "PermissionError" in barred and "ARM OK" in barred  # the arm, but not its far end
+        forge = ("import os; from octopus.bench import guest; fd = os.open('/dev/video0', os.O_RDWR)\n"
+                 "try:\n    guest.set_format(fd, guest.OUTPUT, 96, 72); os.write(fd, bytes(96 * 72 * 2)); print('FRAME')\n"
+                 "except OSError:\n    print('no second writer')")
+        camera = machine.run("bash", "-c", f"cd ~/octopus && .venv/bin/python -c \"{forge}\"", client=True, check=False)
+        assert "no second writer" in camera.stdout, camera.stdout + camera.stderr
+        feed = machine.run("aplay", "-q", "-D", guest.MIC_FEED, *guest.PCM, input="\0" * 3200, client=True,
+                           check=False)
+        tap = machine.run("arecord", "-q", "-D", guest.SPEAKER_TAP, *guest.PCM, "-s", "320", client=True, check=False)
+        for held in (feed, tap):  # the bridge holds what the microphone hears and what the speaker plays
+            assert held.returncode != 0 and "busy" in held.stderr
         looked = machine.run("bash", "-c", f"ls {vm_root} /Users 2>&1; mount | grep -cE 'virtiofs|9p|sshfs'",
                              check=False).stdout
         assert "No such file or directory" in looked and looked.strip().endswith("0")

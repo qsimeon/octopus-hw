@@ -191,6 +191,20 @@ def arm_ports(listing: str) -> list[int]:
             if block.startswith("Port ") and f"({ARM_VENDOR}:{ARM_PRODUCT})" in block]
 
 
+def wait_for_arm(seconds: float = 5.0) -> str:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        name = find_arm_tty()
+        if name and Path(f"/dev/{name}").exists():
+            return name
+        time.sleep(0.05)
+    raise OSError("the arm's serial port did not appear")
+
+
+def _ports() -> str:
+    return subprocess.run(["usbip", "port"], capture_output=True, text=True).stdout
+
+
 def stop_old_usbipd() -> None:
     """Stop the USB/IP daemon a killed bridge left behind, if it is still that daemon."""
     try:
@@ -225,6 +239,7 @@ class Bridge:
         self.feed: subprocess.Popen | None = None
         self.mic_queue: queue.Queue[bytes] = queue.Queue(maxsize=50)
         self.usbipd: subprocess.Popen | None = None
+        self.attached: list[int] | None = None  # USB/IP ports this bridge attached the arm to; None before any
 
     # ---- devices -------------------------------------------------------
 
@@ -285,17 +300,18 @@ class Bridge:
 
     def plug_usb(self, plugged: bool) -> dict:
         if plugged:
-            if find_arm_tty() is None:
-                _run("usbip", "attach", "-r", "127.0.0.1", "-d", UDC)
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                name = find_arm_tty()
-                if name and Path(f"/dev/{name}").exists():
-                    return {"tty": name}
-                time.sleep(0.05)
-            raise OSError("the arm's serial port did not appear")
-        for port in arm_ports(subprocess.run(["usbip", "port"], capture_output=True, text=True).stdout):
+            if find_arm_tty() is not None:
+                return {"tty": wait_for_arm()}
+            before = set(arm_ports(_ports()))
+            _run("usbip", "attach", "-r", "127.0.0.1", "-d", UDC)
+            name = wait_for_arm()
+            # Only now does `usbip port` show the arm's IDs: they are read from the device once it has enumerated.
+            self.attached = (self.attached or []) + [port for port in arm_ports(_ports()) if port not in before]
+            return {"tty": name}
+        # The ports it attached; before it has attached any, as after a bridge that was killed, what carries the arm's IDs.
+        for port in arm_ports(_ports()) if self.attached is None else self.attached:
             _run("usbip", "detach", "-p", str(port))
+        self.attached = []
         deadline = time.monotonic() + 5
         while find_arm_tty() is not None and time.monotonic() < deadline:
             time.sleep(0.05)
