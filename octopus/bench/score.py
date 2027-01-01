@@ -150,10 +150,12 @@ def clock_offset(events: list[dict]) -> float:
 
 
 class _Clock:
+    """The bench's measurements of the VM's clock, looked up by the VM's own time, as claims carry it."""
+
     def __init__(self, events: list[dict]):
-        clocks = [e for e in events if e["event"] == "clock"]
-        self.times = [e["t"] for e in clocks]
-        self.offsets = [e["offset"] for e in clocks]
+        clocks = sorted((e["t"] - e["offset"], e["offset"]) for e in events if e["event"] == "clock")
+        self.times = [guest_time for guest_time, _ in clocks]
+        self.offsets = [offset for _, offset in clocks]
 
     def offset_near(self, t: float) -> float:
         if not self.times:

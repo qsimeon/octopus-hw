@@ -23,6 +23,11 @@ from octopus.bench.score import format_report, score_files
 
 def _up(args) -> int:
     scenario = json.loads(Path(args.scenario).read_text()) if args.scenario else None
+
+    def leave(*_):  # a stop asked for while the bench starts: Bench.start undoes what it began
+        raise SystemExit(1)
+
+    signal.signal(signal.SIGTERM, leave)
     bench = Bench(Path(args.dir), seed=args.seed, scenario=scenario, vm=args.vm).start()
     if args.vm is None:
         print(f"Bench running. Give Octopus only {bench.dev}")

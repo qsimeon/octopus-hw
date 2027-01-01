@@ -18,8 +18,11 @@ as it would a USB device shared over a network. Unplugging detaches it, which
 the kernel sees as a cable pulled.
 
 The bridge runs as root, keeps no record of its own and sends everything it
-sees to the host. It uses only the standard library, so it runs on the VM's
-system Python, and the host imports its framing and V4L2 helpers.
+sees to the host. A client runs as the VM's ``octopus`` user, which has no
+sudo, and the arm's far end is root's alone, so a client can use the devices
+but can't answer for them. The bridge uses only the standard library, so it
+runs on the VM's system Python, and the host imports its framing and V4L2
+helpers.
 
     sudo python3 guest.py --host host.lima.internal --port PORT   # token on stdin
 """
@@ -145,6 +148,7 @@ MIC_PCM = "plughw:CARD=Loopback,DEV=0,SUBDEV=1"  # a client records here
 SPEAKER_TAP = "plughw:CARD=Loopback,DEV=1,SUBDEV=0"
 MIC_FEED = "plughw:CARD=Loopback,DEV=1,SUBDEV=1"
 STATUS_DIR = Path("/run/octopus-bench")
+USBIPD_PID = STATUS_DIR / "usbipd.pid"
 CHUNK_BYTES = 640  # 20 ms of 16 kHz mono 16-bit audio
 
 
@@ -156,21 +160,56 @@ def _write(path: Path, value: str) -> None:
     path.write_text(value)
 
 
-def _end(process: subprocess.Popen | None) -> None:
-    """Stop a helper process; aplay can sit out a SIGTERM while its buffer drains."""
-    if process is None or process.poll() is not None:
+def _end(process: subprocess.Popen | None, seconds: float = 1.0) -> None:
+    """Stop a helper process, then close its pipes.
+
+    aplay can sit out a SIGTERM while its buffer drains, so it gets a kill
+    after ``seconds``. The pipes close only once it has gone: closing a full
+    one first would wait on a reader that is no longer reading.
+    """
+    if process is None:
         return
-    if process.stdin is not None:
+    if process.poll() is None:
+        process.terminate()
         try:
-            process.stdin.close()
-        except OSError:
-            pass
-    process.terminate()
+            process.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    for stream in (process.stdin, process.stdout):
+        if stream is not None:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+
+
+def arm_ports(listing: str) -> list[int]:
+    """The ``usbip port`` numbers that carry this bench's arm, and no other imported device."""
+    blocks = re.split(r"^(?=Port \d+:)", listing, flags=re.MULTILINE)
+    return [int(block.split(":")[0].split()[1]) for block in blocks
+            if block.startswith("Port ") and f"({ARM_VENDOR}:{ARM_PRODUCT})" in block]
+
+
+def stop_old_usbipd() -> None:
+    """Stop the USB/IP daemon a killed bridge left behind, if it is still that daemon."""
     try:
-        process.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+        pid = int(USBIPD_PID.read_text())
+        if Path(f"/proc/{pid}/comm").read_text().strip() == "usbipd":
+            os.kill(pid, signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+    USBIPD_PID.unlink(missing_ok=True)
+
+
+def make_private(fd: int) -> None:
+    """Make an open device node root's alone, and check it stayed so once udev has had its say."""
+    subprocess.run(["udevadm", "settle", "--timeout=5"], capture_output=True)
+    os.fchown(fd, 0, 0)
+    os.fchmod(fd, 0o600)
+    mode = os.fstat(fd)
+    if mode.st_uid != 0 or mode.st_gid != 0 or mode.st_mode & 0o077:
+        raise OSError("the arm's far end is open to other users")
 
 
 class Bridge:
@@ -198,7 +237,8 @@ class Bridge:
              "exclusive_caps=1")
 
     def make_gadget(self) -> None:
-        subprocess.run(["pkill", "-x", "usbipd"], capture_output=True)  # left by a bridge that was killed
+        STATUS_DIR.mkdir(mode=0o755, exist_ok=True)
+        stop_old_usbipd()
         if GADGET.exists():
             self.remove_gadget()
         GADGET.mkdir()
@@ -218,10 +258,12 @@ class Bridge:
         (config / "acm.usb0").symlink_to(function)
         port = int((function / "port_num").read_text())
         self.serial_fd = os.open(f"/dev/ttyGS{port}", os.O_RDWR | os.O_NOCTTY)
+        make_private(self.serial_fd)
         tty.setraw(self.serial_fd)
         _write(GADGET / "UDC", UDC)
         self.usbipd = subprocess.Popen(["usbipd", "--device", "--ipv4"], stdout=subprocess.DEVNULL,
                                        stderr=subprocess.DEVNULL)
+        USBIPD_PID.write_text(f"{self.usbipd.pid}\n")
         time.sleep(0.5)
 
     def remove_gadget(self) -> None:
@@ -230,6 +272,7 @@ class Bridge:
         except (OSError, subprocess.CalledProcessError):
             pass
         _end(self.usbipd)
+        USBIPD_PID.unlink(missing_ok=True)
         if (GADGET / "UDC").exists() and (GADGET / "UDC").read_text().strip():
             _write(GADGET / "UDC", "\n")
         for path in (GADGET / "configs" / "c.1" / "acm.usb0",):
@@ -251,9 +294,8 @@ class Bridge:
                     return {"tty": name}
                 time.sleep(0.05)
             raise OSError("the arm's serial port did not appear")
-        ports = subprocess.run(["usbip", "port"], capture_output=True, text=True).stdout
-        for port in re.findall(r"^Port (\d+): <Port in Use>", ports, flags=re.MULTILINE):
-            _run("usbip", "detach", "-p", str(int(port)))
+        for port in arm_ports(subprocess.run(["usbip", "port"], capture_output=True, text=True).stdout):
+            _run("usbip", "detach", "-p", str(port))
         deadline = time.monotonic() + 5
         while find_arm_tty() is not None and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -359,36 +401,37 @@ class Bridge:
     # ---- run -------------------------------------------------------------
 
     def run(self) -> None:
-        self.load_modules()
-        self.make_gadget()
-        self.start_audio()
-        self.sock = socket.create_connection((self.host, self.port), timeout=10)
-        self.sock.settimeout(None)
-        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.send(CONTROL, json.dumps({"op": "hello", "token": self.token, "guest": time.time()}).encode())
-        for target in (self.pump_serial, self.pump_speaker, self.pump_microphone):
-            threading.Thread(target=target, name=target.__name__, daemon=True).start()
         try:
-            while not self.stop.is_set():
-                channel, payload = read_frame(self.sock)
-                if channel == SERIAL and self.serial_fd is not None:
-                    os.write(self.serial_fd, payload)
-                elif channel == FRAME:
-                    self.show_frame(payload)
-                elif channel == MIC:
-                    try:
-                        self.mic_queue.put_nowait(payload)
-                    except queue.Full:
-                        pass
-                elif channel == CONTROL:
-                    request = json.loads(payload)
-                    try:
-                        reply = {"ok": True, **self.control(request)}
-                    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
-                        reply = {"ok": False, "error": str(error)}
-                    self.send(CONTROL, json.dumps({"reply": request.get("id"), **reply}).encode())
-        except (EOFError, OSError):
-            pass
+            self.load_modules()
+            self.make_gadget()
+            self.start_audio()
+            self.sock = socket.create_connection((self.host, self.port), timeout=10)
+            self.sock.settimeout(None)
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.send(CONTROL, json.dumps({"op": "hello", "token": self.token, "guest": time.time()}).encode())
+            for target in (self.pump_serial, self.pump_speaker, self.pump_microphone):
+                threading.Thread(target=target, name=target.__name__, daemon=True).start()
+            try:
+                while not self.stop.is_set():
+                    channel, payload = read_frame(self.sock)
+                    if channel == SERIAL and self.serial_fd is not None:
+                        os.write(self.serial_fd, payload)
+                    elif channel == FRAME:
+                        self.show_frame(payload)
+                    elif channel == MIC:
+                        try:
+                            self.mic_queue.put_nowait(payload)
+                        except queue.Full:
+                            pass
+                    elif channel == CONTROL:
+                        request = json.loads(payload)
+                        try:
+                            reply = {"ok": True, **self.control(request)}
+                        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+                            reply = {"ok": False, "error": str(error)}
+                        self.send(CONTROL, json.dumps({"reply": request.get("id"), **reply}).encode())
+            except (EOFError, OSError):
+                pass  # the bench went away
         finally:
             self.close()
 

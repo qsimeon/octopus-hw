@@ -66,6 +66,13 @@ class Bench:
     # ---- lifecycle -------------------------------------------------------
 
     def start(self) -> "Bench":
+        try:
+            return self._start()
+        except BaseException:
+            self.stop()  # undo whatever part of the start happened, the VM's bridge included
+            raise
+
+    def _start(self) -> "Bench":
         self.dev.mkdir(parents=True, exist_ok=True)
         self.hidden.mkdir(parents=True, exist_ok=True)
         self.truth = TruthRecord(self.hidden / "truth.jsonl")
@@ -101,14 +108,15 @@ class Bench:
         return self
 
     def stop(self) -> None:
+        """Stop the bench, or whatever part of it a failed start left running."""
         self._stop.set()
         for thread in self._threads:
             thread.join(timeout=CONTROL_READ_SECONDS + 2)
         self._threads.clear()
-        self.arm.unplug()
-        self.speaker.stop()
-        self.microphone.stop()
-        self.camera.unplug()
+        for name, action in (("arm", "unplug"), ("speaker", "stop"), ("microphone", "stop"), ("camera", "unplug")):
+            device = getattr(self, name, None)
+            if device is not None:
+                getattr(device, action)()
         (self.dev / "ttyACM0.json").unlink(missing_ok=True)
         (self.hidden / "control.sock").unlink(missing_ok=True)
         if self.vm is not None:
@@ -116,6 +124,7 @@ class Bench:
         if self.truth is not None:
             self.truth.write("bench_down", reads={str(k): v for k, v in sorted(self.responder.reads.items())})
             self.truth.close()
+            self.truth = None
 
     def __enter__(self):
         return self.start()
@@ -154,17 +163,23 @@ class Bench:
             self.truth.write("clock", offset=round(offset, 4), rtt=round(rtt, 4))
 
     def _disconnect_vm(self) -> None:
-        try:
-            self.link.request("stop", timeout=5)
-        except OSError:
-            pass
-        try:
-            self.bridge.wait(timeout=15)
-        except Exception:
-            self.bridge.kill()
-            self.bridge.wait()
-        self.link.close()
-        self._bridge_log.close()
+        link, bridge = getattr(self, "link", None), getattr(self, "bridge", None)
+        if link is not None:
+            try:
+                link.request("stop", timeout=5)
+            except OSError:
+                pass
+        if bridge is not None:
+            try:
+                bridge.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                bridge.kill()
+                bridge.wait()
+        if link is not None:
+            link.close()
+        if getattr(self, "_bridge_log", None) is not None:
+            self._bridge_log.close()
+        self.link = self.bridge = self._bridge_log = None
 
     # ---- faults ----------------------------------------------------------
 

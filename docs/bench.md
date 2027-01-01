@@ -115,14 +115,14 @@ flowchart LR
 | Speaker | ALSA card `Loopback`, device 0, subdevice 0, with its status in `/run/octopus-bench/speaker0.json` | `snd-aloop` |
 | Microphone | ALSA card `Loopback`, device 0, subdevice 1 | `snd-aloop` |
 
-The bridge, a standard-library Python program the bench copies into the VM and runs as root, holds each device's far end: the gadget's `/dev/ttyGS0`, the camera's output side and the sound card's other half. It carries them over one TCP connection to the bench, and proves itself with a token the bench hands it on stdin, so a process in the VM that finds the port can't pose as a device. The bench measures the VM's clock against its own every two seconds and records it, and the scorer moves each claim from the VM onto the bench's clock by the nearest measurement: the VM's clock drifts by a few milliseconds a minute between Lima's corrections. A camera claim from the VM names its frame by the digest of its pixels, which the truth record also keeps. When the bench stops, the bridge removes every device and leaves the VM as it found it.
+The bridge, a standard-library Python program the bench copies into the VM and runs as root, holds each device's far end: the gadget's `/dev/ttyGS0`, the camera's output side and the sound card's other half. It carries them over one TCP connection to the bench, and proves itself with a token the bench hands it on stdin. Clients run as the VM's `octopus` user, as Octopus would on a Pi: it belongs to the device groups and has no sudo, so it can't read the bridge's token or pose as a device, and the gadget's serial port is root's alone, so a client can open the arm but can't answer for it. Whatever a client does inside the VM, the scorer grades its claims against what the bench recorded on the Mac, so a reading a client forged would mislead only the client. The bench measures the VM's clock against its own every two seconds and records it, and the scorer moves each claim from the VM onto the bench's clock by the nearest measurement: the VM's clock drifts by a few milliseconds a minute between Lima's corrections. A camera claim from the VM names its frame by the digest of its pixels, which the truth record also keeps. When the bench stops, or fails partway through starting, the bridge removes the devices it made and detaches only its own arm.
 
 Set-up, once, with [Lima](https://lima-vm.io):
 
 ```bash
 brew install lima
 limactl create --name=octobench octopus/bench/octobench.yaml   # Ubuntu 26.04, no Mac folder mounted
-limactl start octobench                                        # installs v4l2loopback, ALSA and USB/IP tools
+limactl start octobench                                        # adds the kernel's fake devices and the octopus user
 ```
 
 Then:
@@ -139,6 +139,6 @@ The demo in the VM gives the grades of the table above, step for step. What the 
 
 The user-space bench runs on macOS or Linux. Its serial port is a real pseudo-terminal, but its camera and sound devices are a frame file and sockets, and its USB identity is a file.
 
-The VM bench shows ordinary device nodes, but it doesn't hide what they are. `lsmod` lists `usbip_vudc`, `vhci_hcd`, `v4l2loopback` and `snd_aloop`, the sound card is named `Loopback`, and the arm sits on a virtual host controller. A client that digs will find the fakes, so the bench tests whether a client checks its work, not whether it can tell a real rig from a simulated one. The speaker's status is a file standing in for a Bluetooth stack, and a disconnected speaker keeps its ALSA device, where a real Bluetooth speaker would vanish. Lima's networking lets the VM reach services on the Mac's loopback address, which is how the bridge reaches the bench. Before an agent that acts on its own runs in the VM, that access should be narrowed to the bench's port.
+The VM bench shows ordinary device nodes, but it doesn't hide what they are. `lsmod` lists `usbip_vudc`, `vhci_hcd`, `v4l2loopback` and `snd_aloop`, the sound card is named `Loopback`, and the arm sits on a virtual host controller. A client that digs will find the fakes, so the bench tests whether a client checks its work, not whether it can tell a real rig from a simulated one. The speaker's status is a file standing in for a Bluetooth stack, and a disconnected speaker keeps its ALSA device, where a real Bluetooth speaker would vanish. Lima's own user in the VM has passwordless sudo, as in every Lima VM. The bench uses it only to start the bridge and install the client, which then runs as `octopus`. Lima's networking lets the VM reach services on the Mac's loopback address, which is how the bridge reaches the bench. Before an agent that acts on its own runs in the VM, that access should be narrowed to the bench's port.
 
 Either way, the simulated devices behave as they were written to behave: passing the bench says nothing about a device nobody has modelled, which is what the real rig is for.

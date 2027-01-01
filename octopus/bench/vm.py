@@ -4,8 +4,9 @@ With ``Bench(root, vm="octobench")`` the devices a client uses live in a Lima
 VM as ordinary kernel devices (see ``guest.py``), while the simulation, the
 fault injector and the truth record stay in the bench process on the host. The
 VM mounts no host folder, so nothing inside it can read the truth record. The
-bridge in the VM proves itself with a token it reads on stdin, so a process in
-the VM that finds the bench's port can't pose as a device.
+bridge in the VM proves itself with a token it reads on stdin, and clients run
+as the VM's ``octopus`` user, which can't become root, so a client that finds
+the bench's port can't pose as a device.
 
 This module holds the host's end: ``Link`` (the TCP connection), one host-side
 class per device, and ``VirtualMachine`` (the few ``limactl`` calls needed).
@@ -35,6 +36,8 @@ from octopus.bench.wire import Packet, PacketReader
 
 DEFAULT_VM = "octobench"
 GUEST_BRIDGE = "/opt/octopus-bench/guest.py"
+CLIENT_USER = "octopus"  # made by octobench.yaml: the device groups, no sudo
+CLIENT_FILES = ("pyproject.toml", "uv.lock", "octopus.toml", "README.md")  # with the tracked octopus/ package
 HELLO_SECONDS = 5.0
 
 
@@ -42,8 +45,13 @@ class Link:
     """The host's end of the one TCP connection the bridge in the VM opens.
 
     Each device channel is handled on its own thread, so a handler waiting for
-    the bench's lock never holds up the VM's answers to control requests.
+    the bench's lock never holds up the VM's answers to control requests. A
+    send that can't finish within ``SEND_SECONDS`` means the VM has stopped
+    reading: the link drops the connection rather than wait on it, so nothing
+    on the host hangs on a stalled VM.
     """
+
+    SEND_SECONDS = 2.0
 
     def __init__(self, port: int = 0):
         self.token = secrets.token_hex(16)
@@ -90,14 +98,18 @@ class Link:
             try:
                 channel, payload = guest.read_frame(connection)
                 hello = json.loads(payload)
-                if channel != guest.CONTROL or not secrets.compare_digest(str(hello.get("token", "")), self.token):
+                token = hello.get("token") if isinstance(hello, dict) else None
+                if channel != guest.CONTROL or not isinstance(token, str) or \
+                        not secrets.compare_digest(token.encode(), self.token.encode()):
                     raise ValueError("wrong token")
-            except (EOFError, OSError, ValueError):
+            except Exception:  # anything else a stranger sends is refused the same way
                 self.refused += 1
                 connection.close()
                 continue
             connection.settimeout(None)
             connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO,
+                                  struct.pack("ll", int(self.SEND_SECONDS), int(self.SEND_SECONDS % 1 * 1e6)))
             self._sock = connection
             self.ready.set()
             self._read(connection)
@@ -110,6 +122,8 @@ class Link:
                 channel, payload = guest.read_frame(connection)
                 if channel == guest.CONTROL:
                     reply = json.loads(payload)
+                    if not isinstance(reply, dict):
+                        raise ValueError("a control reply must be an object")
                     with self._replied:
                         self._pending[reply.get("reply")] = reply
                         self._replied.notify_all()
@@ -120,21 +134,37 @@ class Link:
         finally:
             connection.close()
 
-    def send(self, channel: bytes, payload: bytes) -> None:
+    def send(self, channel: bytes, payload: bytes) -> bool:
+        """Send one frame to the VM; False if there is no VM or it has stopped reading."""
         connection = self._sock
         if connection is None:
-            return
+            return False
+        if not self._send_lock.acquire(timeout=self.SEND_SECONDS):
+            self._drop(connection)
+            return False
         try:
-            guest.send_frame(connection, self._send_lock, channel, payload)
+            connection.sendall(guest.HEADER.pack(channel, len(payload)) + payload)
+            return True
+        except OSError:
+            self._drop(connection)
+            return False
+        finally:
+            self._send_lock.release()
+
+    def _drop(self, connection: socket.socket) -> None:
+        self.ready.clear()
+        try:
+            connection.shutdown(socket.SHUT_RDWR)  # wakes the reader, which closes it
         except OSError:
             pass
 
     def request(self, op: str, timeout: float = 10.0, **fields) -> dict:
+        deadline = time.monotonic() + timeout
         with self._replied:
             self._next_id += 1
             ident = self._next_id
-        self.send(guest.CONTROL, json.dumps({"op": op, "id": ident, **fields}).encode())
-        deadline = time.monotonic() + timeout
+        if not self.send(guest.CONTROL, json.dumps({"op": op, "id": ident, **fields}).encode()):
+            raise OSError(f"the VM is not connected, so it could not do {op!r}")
         with self._replied:
             while ident not in self._pending:
                 left = deadline - time.monotonic()
@@ -229,10 +259,12 @@ class StreamSpeaker:
     The stream carries silence between sounds. A sound starts with the first
     chunk louder than ``LOUD_RMS`` and ends after ``GAP_SECONDS`` of quiet; the
     truth record gets one ``speaker`` event per sound, as the first version
-    wrote one per connection. Its ``connected_at`` is when that first chunk
-    reached the bench, which can't be earlier than the client sent it. The room
-    places the samples by their position in the stream instead, so a sound
-    plays back whole even when chunks arrive in bursts. ``status`` is what the VM shows a client in
+    wrote one per connection. A sound starts where its first loud chunk
+    reached the bench, which can't be earlier than the client sent it, and the
+    rest of it follows sample by sample from there, so it plays back whole and
+    in order even when its chunks arrive in bursts. Between sounds the stream
+    position follows arrival again, never stepping back into the last sound.
+    The status is what the VM shows a client in
     ``/run/octopus-bench/speaker0.json``, standing in for a Bluetooth stack.
     """
 
@@ -247,6 +279,7 @@ class StreamSpeaker:
         self.faults: dict[str, float] = {}
         self.lock = threading.Lock()
         self.cursor: float | None = None  # host time of the next sample in the stream
+        self.last_end = float("-inf")  # host time the last sound ended
         self.sound: dict | None = None
         link.on(guest.SPEAKER, self._receive)
 
@@ -284,8 +317,8 @@ class StreamSpeaker:
         samples = np.frombuffer(payload[:len(payload) // 2 * 2], dtype="<i2")
         seconds = samples.size / RATE
         with self.lock:
-            if self.cursor is None or abs(self.cursor + seconds - now) > 0.1:
-                self.cursor = now - seconds  # the stream started or stalled: this chunk ends now
+            if self.sound is None:  # between sounds: this chunk ended as it arrived
+                self.cursor = max(now - seconds, self.last_end)
             begin, self.cursor = self.cursor, self.cursor + seconds
             if rms(samples) < self.LOUD_RMS:
                 if self.sound is not None and begin - self.sound["end"] >= self.GAP_SECONDS:
@@ -307,6 +340,7 @@ class StreamSpeaker:
         sound, self.sound = self.sound, None
         if sound is None:
             return
+        self.last_end = sound["end"]
         sent, played = np.concatenate(sound["sent"]), np.concatenate(sound["played"])
         self.truth.write("speaker", connected_at=round(sound["arrived"], 4), start=round(sound["start"], 4),
                          seconds=round(sent.size / RATE, 4), rms_sent=round(rms(sent), 1),
@@ -366,27 +400,41 @@ class StreamMicrophone:
                 due = time.time()  # fell far behind: skip ahead rather than flood the VM
 
 
+def client_files(repo: Path) -> list[str]:
+    """What a client in the VM needs of a checkout: the tracked package and its project files.
+
+    Tracked files only, so a bench folder kept inside the checkout, with its
+    truth record, never travels into the VM.
+    """
+    listed = subprocess.run(["git", "-C", str(repo), "ls-files", "-z", "--", "octopus", *CLIENT_FILES],
+                            check=True, capture_output=True, text=True).stdout.split("\0")
+    return [f for f in listed if f and (repo / f).is_file()]
+
+
 class VirtualMachine:
-    """The Lima VM the devices live in. It must exist and run; ``docs/bench.md`` says how to make it."""
+    """The Lima VM the devices live in. It must exist and run; ``docs/bench.md`` says how to make it.
+
+    Commands run as Lima's own user, which has sudo, unless ``root`` or
+    ``client`` is given; ``client`` runs them as ``CLIENT_USER``.
+    """
 
     def __init__(self, name: str = DEFAULT_VM):
         self.name = name
 
-    def _command(self, command, root: bool, login: bool) -> list[str]:
+    def _command(self, command, root: bool, client: bool) -> list[str]:
         if root:
             command = ["sudo", *command]
-        elif login:
-            # A fresh login, so groups added after Lima opened its SSH session (dialout, video, audio) apply.
-            command = ["bash", "-c", 'exec sudo -u "$USER" -H -- "$@"', "bash", *command]
+        elif client:
+            command = ["sudo", "-u", CLIENT_USER, "-H", "--", *command]
         return ["limactl", "shell", "--workdir", "/", self.name, *command]
 
-    def run(self, *command: str, root: bool = False, login: bool = False, input: str | None = None,
+    def run(self, *command: str, root: bool = False, client: bool = False, input: str | None = None,
             check: bool = True, timeout: float = 120) -> subprocess.CompletedProcess:
-        return subprocess.run(self._command(command, root, login), input=input, capture_output=True, text=True,
+        return subprocess.run(self._command(command, root, client), input=input, capture_output=True, text=True,
                               check=check, timeout=timeout)
 
-    def popen(self, *command: str, root: bool = False, login: bool = False, **kwargs) -> subprocess.Popen:
-        return subprocess.Popen(self._command(command, root, login), **kwargs)
+    def popen(self, *command: str, root: bool = False, client: bool = False, **kwargs) -> subprocess.Popen:
+        return subprocess.Popen(self._command(command, root, client), **kwargs)
 
     def install_bridge(self) -> None:
         source = Path(__file__).with_name("guest.py")
@@ -397,20 +445,21 @@ class VirtualMachine:
         self.run("rm", "-f", staged)
 
     def install_client(self, repo: Path) -> None:
-        """Copy this checkout's code, without the website and results, to ``~/octopus`` in the VM and sync it."""
-        listed = subprocess.run(["git", "-C", str(repo), "ls-files", "-co", "--exclude-standard"], check=True,
-                                capture_output=True, text=True).stdout.split("\n")
-        files = [f for f in listed if f and not f.startswith(("docs/", "results/")) and (repo / f).is_file()]
+        """Put this checkout's package in the client user's ``~/octopus`` in the VM, replacing what was there."""
         staged = "/tmp/octopus-client.tgz"
         with tempfile.TemporaryDirectory() as folder:
             archive = Path(folder) / "client.tgz"
-            subprocess.run(["tar", "-czf", str(archive), "-C", str(repo), *files], check=True,
+            subprocess.run(["tar", "-czf", str(archive), "-C", str(repo), *client_files(repo)], check=True,
                            env={**os.environ, "COPYFILE_DISABLE": "1"})
+            os.chmod(archive, 0o644)
             subprocess.run(["limactl", "copy", str(archive), f"{self.name}:{staged}"], check=True,
                            capture_output=True, timeout=60)
-        self.run("bash", "-c", f"rm -rf ~/octopus/octopus ~/octopus/tests && mkdir -p ~/octopus && "
-                 f"tar -xzf {staged} -C ~/octopus 2>/dev/null && rm -f {staged} && "
-                 "cd ~/octopus && ~/.local/bin/uv sync --locked --no-dev --quiet", timeout=600)
+        try:
+            self.run("bash", "-c", "mkdir -p ~/octopus && find ~/octopus -mindepth 1 -maxdepth 1 ! -name .venv "
+                     f"-exec rm -rf {{}} + && tar -xzf {staged} -C ~/octopus 2>/dev/null && "
+                     "cd ~/octopus && uv sync --locked --no-dev --quiet", client=True, timeout=600)
+        finally:
+            self.run("rm", "-f", staged, check=False)
 
     def start_bridge(self, port: int, token: str, log) -> subprocess.Popen:
         process = self.popen("python3", GUEST_BRIDGE, "--host", "host.lima.internal", "--port", str(port),

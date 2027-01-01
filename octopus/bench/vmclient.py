@@ -8,7 +8,8 @@ file. Its arm code is the first version's, byte for byte.
 
 The host drives both clients through ``GuestClients``: one JSON line per call
 over the stdin and stdout of a ``limactl shell``, so the fault injector and
-the truth record never enter the VM.
+the truth record never enter the VM. The clients run as the VM's ``octopus``
+user, as Octopus would on a Pi: the device groups and no sudo.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from octopus.bench import audio, guest
 from octopus.bench.demo import BenchClient
 
 FRAME_TIMEOUT = 1.0
-GUEST_REPO = "octopus"  # the checkout's folder in the VM user's home
+GUEST_REPO = "octopus"  # the checkout's folder in the client user's home
 CALLS = ("torque_on", "position", "move_trusting", "move_checked", "play_trusting", "play_checked",
          "capture_trusting", "capture_checked", "close")
 
@@ -120,7 +121,7 @@ class GuestClients:
         from octopus.bench.vm import VirtualMachine
 
         self.process = VirtualMachine(vm).popen(
-            "bash", "-c", f"cd ~/{GUEST_REPO} && exec .venv/bin/python -m octopus.bench.vmclient", login=True,
+            "bash", "-c", f"cd ~/{GUEST_REPO} && exec .venv/bin/python -m octopus.bench.vmclient", client=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
         if not json.loads(self._line()).get("ready"):
             raise RuntimeError("the client in the VM did not start")
